@@ -32,8 +32,8 @@ test('stage-platform-packages generates valid manifests for all 5 targets and ma
       assert.equal(manifest.main, 'trademaster.node');
       assert.ok(Array.isArray(manifest.os) && manifest.os.length === 1);
       assert.ok(Array.isArray(manifest.cpu) && manifest.cpu.length === 1);
-      assert.ok(fs.existsSync(path.join(entry.dir, 'LICENSE-MIT')));
-      assert.ok(fs.existsSync(path.join(entry.dir, 'LICENSE-APACHE')));
+      assert.ok(fs.existsSync(path.join(entry.dir, 'LICENSE')));
+      assert.ok(!fs.existsSync(path.join(entry.dir, 'LICENSE-MIT')));
       assert.ok(fs.existsSync(path.join(entry.dir, 'README.md')));
     }
 

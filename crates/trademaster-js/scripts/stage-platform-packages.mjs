@@ -104,7 +104,7 @@ export function stagePlatformPackages(stagingDir, options = {}) {
       version: rootPkg.version,
       description: `Prebuilt native NAPI-RS binary for trademaster (${meta.triple}).`,
       main: 'trademaster.node',
-      files: ['trademaster.node', 'LICENSE-MIT', 'LICENSE-APACHE', 'README.md'],
+      files: ['trademaster.node', 'LICENSE', 'README.md'],
       os: meta.os,
       cpu: meta.cpu,
       ...(meta.libc ? { libc: meta.libc } : {}),
@@ -123,7 +123,7 @@ export function stagePlatformPackages(stagingDir, options = {}) {
       `# ${pkgName}\n\nPrebuilt \`${meta.triple}\` native binary for [\`trademaster\`](https://www.npmjs.com/package/trademaster).\n`,
       'utf8',
     );
-    for (const lic of ['LICENSE-MIT', 'LICENSE-APACHE']) {
+    for (const lic of ['LICENSE']) {
       const src = path.join(repoRoot, lic);
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, path.join(pkgDir, lic));

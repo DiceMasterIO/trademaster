@@ -4,7 +4,7 @@
   "description": "Headless, server-authoritative game economy, inventory, and trading engine for Node.js and Bun.",
   "main": "index.js",
   "types": "index.d.ts",
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/DiceMasterIO/trademaster.git",
