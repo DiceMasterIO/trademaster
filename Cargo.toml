@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trademaster-domain",
+    "crates/trademaster-pg",
+    "crates/trademaster-risk",
+    "crates/trademaster-cli",
+    "crates/trademaster-py",
+    "crates/trademaster-js",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/trademaster/trademaster"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+trademaster-domain = { path = "crates/trademaster-domain", version = "1.0.0" }
+trademaster-pg = { path = "crates/trademaster-pg", version = "1.0.0" }
+trademaster-risk = { path = "crates/trademaster-risk", version = "1.0.0" }
+anyhow = "1.0.98"
+chrono = { version = "0.4.41", features = ["serde"] }
+clap = { version = "4.5.53", features = ["derive", "env"] }
+criterion = { version = "0.5.1", default-features = false }
+flate2 = "1.1.10"
+futures-util = "0.3.31"
+hex = "0.4.3"
+proptest = "1.6.0"
+rand = "0.9.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
+thiserror = "2.0.17"
+tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
+uuid = { version = "1.16.0", features = ["v4", "v7", "serde"] }
