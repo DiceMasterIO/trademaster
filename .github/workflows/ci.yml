@@ -1,0 +1,139 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --workspace --examples --benches
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo check --workspace
+
+  domain-and-chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p trademaster-domain --all-targets
+      - run: cargo test -p trademaster-cli --bin trademaster-cli
+
+  postgres-concurrency-and-upgrades:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: trademaster
+          POSTGRES_PASSWORD: trademaster_dev_password
+          POSTGRES_DB: trademaster
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run PostgreSQL concurrency, Phase 2, schema upgrade, Risk, CLI, and example suites
+        env:
+          CI: "1"
+          DATABASE_URL: postgres://trademaster:trademaster_dev_password@127.0.0.1:5439/trademaster
+        run: |
+          cargo test -p trademaster-pg --all-targets -- --nocapture
+          cargo test -p trademaster-risk --all-targets -- --nocapture
+          cargo test -p trademaster-cli --all-targets -- --nocapture
+          cargo run -p trademaster-pg --example 01_p2p_trade_and_sidecar_hook
+          cargo run -p trademaster-pg --example 02_crafting_and_auction_house
+          cargo run -p trademaster-risk --example 03_liveops_risk_and_rollbacks
+
+  python-bindings:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: trademaster
+          POSTGRES_PASSWORD: trademaster_dev_password
+          POSTGRES_DB: trademaster
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel in clean virtualenv and test against PostgreSQL 18
+        env:
+          CI: "1"
+          DATABASE_URL: postgres://trademaster:trademaster_dev_password@127.0.0.1:5439/trademaster
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip maturin
+          maturin develop --manifest-path crates/trademaster-py/Cargo.toml
+          python -m unittest discover -s crates/trademaster-py/tests -v
+
+  js-bindings:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: trademaster
+          POSTGRES_PASSWORD: trademaster_dev_password
+          POSTGRES_DB: trademaster
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build NAPI-RS native addon and test against PostgreSQL 18
+        env:
+          CI: "1"
+          DATABASE_URL: postgres://trademaster:trademaster_dev_password@127.0.0.1:5439/trademaster
+        run: |
+          cargo build -p trademaster-js --release
+          cp target/release/libtrademaster_js.so crates/trademaster-js/trademaster.node
+          node --test crates/trademaster-js/tests/trademaster.test.mjs crates/trademaster-js/tests/npm-packaging.test.mjs
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
