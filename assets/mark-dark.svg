@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="TradeMaster">
+  <title>TradeMaster</title>
+  <path fill="#E6EDF3" d="M10.5 19 H35 L29 25 L35 31 H10.5 A2.5 2.5 0 0 1 8 28.5 V21.5 A2.5 2.5 0 0 1 10.5 19 Z"/>
+  <path fill="#E6EDF3" d="M85.5 19 H61 L67 25 L61 31 H85.5 A2.5 2.5 0 0 0 88 28.5 V21.5 A2.5 2.5 0 0 0 85.5 19 Z"/>
+  <path fill="#E6EDF3" d="M8 40 H34 L30.2 55.2 A3 3 0 0 1 27.3 57.5 H14.7 A3 3 0 0 1 11.8 55.2 Z"/>
+  <path fill="#E6EDF3" d="M62 40 H88 L84.2 55.2 A3 3 0 0 1 81.3 57.5 H68.7 A3 3 0 0 1 65.8 55.2 Z"/>
+  <rect fill="#E6EDF3" x="42" y="43" width="12" height="29" rx="2"/>
+  <rect fill="#E6EDF3" x="21" y="76" width="54" height="11" rx="2.5"/>
+  <polygon fill="#D8AD5C" points="48,11 62,25 48,39 34,25"/>
+</svg>
