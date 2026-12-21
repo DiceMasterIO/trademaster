@@ -1,6 +1,8 @@
-# trademaster (Node.js / TypeScript)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/DiceMasterIO/trademaster/main/assets/logo.svg" alt="TradeMaster" width="340">
+</p>
 
-Native `NAPI-RS` v3 bindings for **Trademaster** — a headless, server-authoritative game economy, inventory, crafting, auction house, and anti-RMT trading engine backed by Rust and PostgreSQL.
+Native `NAPI-RS` v3 bindings for **TradeMaster** — a headless, server-authoritative game economy, inventory, crafting, auction house, and anti-RMT trading engine backed by Rust and PostgreSQL.
 
 ## Quick Start
 
