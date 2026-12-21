@@ -1,0 +1,50 @@
+{
+  "name": "trademaster",
+  "version": "1.0.0",
+  "description": "Headless, server-authoritative game economy, inventory, and trading engine for Node.js and Bun.",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/trademaster/trademaster.git",
+    "directory": "crates/trademaster-js"
+  },
+  "keywords": [
+    "game-economy",
+    "trading",
+    "ledger",
+    "auction-house",
+    "postgresql",
+    "napi-rs"
+  ],
+  "engines": {
+    "node": ">= 18"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ],
+  "napi": {
+    "binaryName": "trademaster",
+    "packageName": "trademaster",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "optionalDependencies": {
+    "trademaster-linux-x64-gnu": "1.0.0",
+    "trademaster-linux-arm64-gnu": "1.0.0",
+    "trademaster-darwin-x64": "1.0.0",
+    "trademaster-darwin-arm64": "1.0.0",
+    "trademaster-win32-x64-msvc": "1.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/trademaster.test.mjs tests/npm-packaging.test.mjs"
+  }
+}
