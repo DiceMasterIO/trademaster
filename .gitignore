@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+.VSCodeCounter/
+*.so
+*.pyd
+*.node
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+*.whl

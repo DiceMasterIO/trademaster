@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: trademaster
+      POSTGRES_PASSWORD: trademaster_dev_password
+      POSTGRES_DB: trademaster
+    ports:
+      - "127.0.0.1:5439:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trademaster -d trademaster"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
