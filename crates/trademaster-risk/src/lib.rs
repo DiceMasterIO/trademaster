@@ -1,0 +1,18 @@
+//! Async Risk & Anti-RMT Flagging Engine (`trademaster-risk`).
+//!
+//! Consumes `outbox_events` off the hot path, computes 10% trimmed-median rolling market
+//! baselines, evaluates all 7 starter RMT/laundering rules (`AH_ORDERBOOK_SKIP`,
+//! `AH_FAST_OUTLIER`, `P2P_PURE_CURRENCY`, `P2P_VALUE_ASYMMETRY`, `PAIR_STRUCTURING`,
+//! `MULE_FAN_OUT`, `WASH_CYCLE`), applies Delayed Payout Holds and optional Critical
+//! auto-quarantine, and provides GM flag triage APIs.
+
+pub mod engine;
+pub mod rules;
+
+pub use engine::RiskEngine;
+pub use rules::{
+    AuctionSaleSignal, ConfidenceLevel, ContextTags, MarketPriceBaseline, RiskAction, RiskConfig,
+    RiskEvaluation, RiskFlag, RiskFlagStatus, RiskSeverity, apply_context_modifiers,
+    classify_score, compute_trimmed_median, detect_wash_cycle, evaluate_auction_sale,
+    evaluate_graph_signals, evaluate_p2p_transfer,
+};
