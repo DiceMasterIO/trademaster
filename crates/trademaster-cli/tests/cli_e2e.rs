@@ -39,7 +39,9 @@ fn unique_schema(prefix: &str) -> String {
 }
 
 fn run_cli(database_url: &str, schema: &str, args: &[&str]) -> Output {
+    // Trace logging proves no log line reaches stdout, which is parsed as JSON.
     Command::new(CLI_BIN)
+        .env("RUST_LOG", "trace")
         .arg("--database-url")
         .arg(database_url)
         .arg("--schema")
@@ -87,7 +89,15 @@ fn cli_rejects_invalid_arguments_and_prints_help() {
         "poll-risk",
         "risk-flags",
         "resolve-risk-flag",
+        "risk-dead-letters",
+        "retry-risk-dead-letter",
         "archive-partitions",
+        "extend-payout-hold",
+        "set-payout-hold",
+        "outbox-consumers",
+        "unregister-outbox-consumer",
+        "sweep-failures",
+        "rebase-ledger-totals",
     ] {
         assert!(help_text.contains(cmd), "help missing subcommand `{cmd}`");
     }
@@ -521,6 +531,10 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
                 "10",
                 "--binding",
                 "unbound",
+                "--retired",
+                "false",
+                "--frozen",
+                "false",
                 "--operator",
                 "gm_cli",
                 "--reason",
@@ -692,7 +706,8 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
         "poll-risk",
     );
     let pr_json: Value = serde_json::from_str(&pr_out).unwrap();
-    assert!(pr_json.is_array());
+    assert!(pr_json["flags"].is_array());
+    assert!(pr_json["interrupted_by"].is_null());
 
     let rf_out = assert_cli_ok(
         &run_cli(&url, &schema, &["risk-flags", "cli-live", "--limit", "50"]),
@@ -767,6 +782,10 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
                 "--output-dir",
                 &cli_arch_dir_str,
                 "--drop-after-export",
+                "--operator",
+                "gm_cli",
+                "--reason",
+                "retention",
             ],
         ),
         "archive-partitions_full",
@@ -820,6 +839,27 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
     let dp_anon_json: Value = serde_json::from_str(&dp_anon).unwrap();
     assert!(dp_anon_json["items"].as_array().unwrap().len() >= 6);
 
+    // Nothing needs re-basing on a database whose history is complete.
+    let rebase = assert_cli_ok(
+        &run_cli(
+            &url,
+            &schema,
+            &[
+                "rebase-ledger-totals",
+                "cli-live",
+                "--operator",
+                "gm",
+                "--reason",
+                "check",
+                "--execute",
+            ],
+        ),
+        "rebase-ledger-totals",
+    );
+    let rebase: Value = serde_json::from_str(&rebase).unwrap();
+    assert_eq!(rebase["accounts_adjusted"], 0);
+    assert_eq!(rebase["executed"], false);
+
     // 10. Negative CLI test: empty `--reason` rejected with non-zero exit code.
     let empty_reason = run_cli(
         &url,
@@ -837,7 +877,7 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
     assert!(!empty_reason.status.success());
 
     // 11. Negative CLI test: corrupt an invariant in SQL and prove `verify-invariants` EXITS NON-ZERO!
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.currency_accounts SET balance = balance + 1 WHERE account_key LIKE 'player:%'"
     ))
     .execute(econ.pool())
@@ -856,7 +896,36 @@ async fn cli_e2e_all_subcommands_live_postgres_and_tamper_exit_code() {
     );
 
     // Cleanup isolated schema.
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_exits_nonzero_and_names_the_rows_it_could_not_complete() {
+    let Some(url) = test_db_url() else { return };
+    let schema = unique_schema("cli_sweep");
+    let econ = PgEconomy::connect(&url, PgConfig::with_schema(&schema))
+        .await
+        .unwrap();
+    econ.migrate().await.unwrap();
+    // An expired lock on an item whose owner is unreadable.
+    trademaster_pg::stmt::query(&format!(
+        "INSERT INTO {schema}.item_instances \
+            (instance_id, realm_id, template_id, account_id, container_id, quantity, binding_policy, \
+             lock_kind, lock_ref, lock_expires_at) \
+            VALUES (gen_random_uuid(), 'eu', 'ore', '', 'bag', 1, 'unbound', 'mail', 'm', now() - interval '1 hour')"
+    ))
+    .execute(econ.pool())
+    .await
+    .unwrap();
+    let out = run_cli(&url, &schema, &["sweep"]);
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["failures"]["locks"][0]["realm_id"], "eu");
+    assert_eq!(report["expired_locks"], 0);
+    trademaster_pg::stmt::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(econ.pool())
+        .await
+        .unwrap();
 }

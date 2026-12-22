@@ -3,8 +3,13 @@
 //! anti-laundering bucket provenance, GDPR pseudonymization, and out-of-tx rejection logging.
 
 use crate::PgEconomy;
-use crate::internal::{TxFailure, TxResult, decode_currency_row, decode_item_row};
+use crate::error::map_sqlx_error;
+use crate::internal::{
+    MarketGate, TRADE_COLUMNS, TxFailure, TxResult, decode_currency_row, decode_item_row,
+    redirect_refunds,
+};
 use crate::migrate::advisory_lock_key;
+use crate::stmt;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,14 +19,15 @@ use std::ops::AsyncFn;
 use trademaster_domain::prepare::canonicalize_json;
 use trademaster_domain::types::apply_metadata_patch;
 use trademaster_domain::{
-    AccountId, CharacterId, ContainerId, CurrencyAccount, CurrencyBucket, CurrencyId,
-    CurrencyPosting, EconomyError, EntityRef, EntityType, EventSource, EventType, IdempotencyKey,
-    InstanceId, ItemInstance, ItemLock, LockKind, LockRef, MetadataPatch, PreparedTokenId,
-    PreparedTradeCommitToken, PreparedTransferToken, RealmId, Result, SpendPriority, TradeId,
-    TradeSession, TradeStatus, TxId, add_escrow_legs, checked_add_i64, escrow_trade_account_key,
-    item_event_snapshot, plan_spend_split, player_currency_account_key, take_refund_legs,
-    trade_event_snapshot, validate_new_or_growing_stack, validate_split_or_consume,
-    validate_transfer_binding,
+    AccountId, BindingPolicy, CharacterId, ContainerId, CurrencyAccount, CurrencyBucket,
+    CurrencyId, CurrencyPosting, EconomyError, EntityRef, EntityType, EventSource, EventType,
+    IdempotencyKey, InstanceId, ItemInstance, ItemLock, LockKind, LockRef, MetadataPatch,
+    PreparedTokenId, PreparedTradeCommitToken, PreparedTransferToken, RealmId, Result,
+    SpendPriority, TradeId, TradeSession, TradeStatus, TxId, add_escrow_legs, checked_add_i64,
+    escrow_trade_account_key, item_event_snapshot, plan_spend_split, plan_spend_split_outliving,
+    player_currency_account_key, saturating_deadline, take_refund_legs_by_priority, trade_deadline,
+    trade_event_snapshot, validate_bind_on_equip, validate_metadata, validate_new_or_growing_stack,
+    validate_split_or_consume, validate_transfer_binding, wallet_spendable,
 };
 
 /// Result of splitting a stack in PostgreSQL.
@@ -50,7 +56,8 @@ pub struct PlayerOps<'a> {
 }
 
 impl PlayerOps<'_> {
-    /// Returns total non-expired spendable currency balance for an account/character.
+    /// Returns what one wallet can spend now, net of any debt. Negative while it owes more than it
+    /// holds.
     pub async fn spendable_balance(
         &self,
         realm_id: &RealmId,
@@ -58,29 +65,37 @@ impl PlayerOps<'_> {
         character_id: Option<&CharacterId>,
         currency_id: &CurrencyId,
     ) -> Result<i64> {
-        let Some(subject_id) = self.engine.lookup_subject_id(realm_id, account_id).await? else {
+        let (mut tx, now) = self.engine.begin_read_tx().await?;
+        let Some(subject_id) = self
+            .engine
+            .lookup_subject_in_tx(&mut tx, realm_id, account_id)
+            .await?
+        else {
+            tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(0);
         };
-        let now = self.engine.current_now().await?;
         let owner_str = subject_id.to_string();
         let sql = self.engine.sql(
-            "SELECT COALESCE(SUM(balance), 0)::BIGINT AS total \
+            "SELECT account_key, realm_id, account_id, character_id, currency_id, bucket, \
+                    expires_at, balance, allow_negative, version \
              FROM {{S}}.currency_accounts \
              WHERE realm_id = $1 AND account_id = $2 \
-               AND (($3::TEXT IS NULL AND character_id IS NULL) OR character_id = $3) \
-               AND currency_id = $4 \
-               AND (expires_at IS NULL OR expires_at > $5)",
+               AND character_id IS NOT DISTINCT FROM $3 AND currency_id = $4 AND balance <> 0",
         );
-        let row = sqlx::query(&sql)
+        let rows = stmt::query(&sql)
             .bind(realm_id.as_str())
             .bind(&owner_str)
             .bind(character_id.map(CharacterId::as_str))
             .bind(currency_id.as_str())
-            .bind(now)
-            .fetch_one(&self.engine.pool)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(crate::error::map_sqlx_error)?;
-        row.try_get("total").map_err(crate::error::map_sqlx_error)
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        let wallet = rows
+            .iter()
+            .map(decode_currency_row)
+            .collect::<TxResult<Vec<_>>>()?;
+        Ok(wallet_spendable(&wallet, now))
     }
 
     /// Reads an item instance by ID within `realm_id`.
@@ -94,17 +109,15 @@ impl PlayerOps<'_> {
                     quantity, binding_policy, lock_kind, lock_ref, lock_expires_at, version, metadata \
              FROM {{S}}.item_instances WHERE realm_id = $1 AND instance_id = $2",
         );
-        let Some(row) = sqlx::query(&sql)
+        let (mut tx, _) = self.engine.begin_read_tx().await?;
+        let row = stmt::query(&sql)
             .bind(realm_id.as_str())
             .bind(instance_id.as_uuid())
-            .fetch_optional(&self.engine.pool)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(crate::error::map_sqlx_error)?
-        else {
-            return Ok(None);
-        };
-        let item = decode_item_row(&row).map_err(unwrap_non_retryable)?;
-        Ok(Some(item))
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(row.as_ref().map(decode_item_row).transpose()?)
     }
 
     /// Transfers an unlocked, non-bound item instance to a destination account/character/container.
@@ -164,9 +177,18 @@ impl PlayerOps<'_> {
                 |mut tx, now, tx_id, corr| async move {
                     if let Some(tok) = prepared_token {
                         tok.ensure_valid_at(now)?;
+                        self.engine
+                            .spend_token_in_tx(&mut tx, tok.token_id, tok.expires_at)
+                            .await?;
                     }
                     self.engine
-                        .check_breakers_in_tx(&mut tx, realm_id, false, &[actor_account], &[])
+                        .check_breakers_in_tx(
+                            &mut tx,
+                            realm_id,
+                            actor_account != to_account,
+                            &[actor_account],
+                            &[],
+                        )
                         .await?;
 
                     let mut locked = self
@@ -224,7 +246,7 @@ impl PlayerOps<'_> {
                              lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(instance_id.as_uuid())
                         .bind(to_account.as_str())
                         .bind(to_character.map(CharacterId::as_str))
@@ -281,28 +303,32 @@ impl PlayerOps<'_> {
         to_character: Option<&CharacterId>,
         to_container: &ContainerId,
     ) -> Result<PreparedTransferToken> {
-        let (mut tx, now) = self.engine.begin_tx().await.map_err(unwrap_non_retryable)?;
+        let (mut tx, now) = self.engine.begin_read_tx().await?;
+        if actor_account != to_account {
+            self.engine
+                .check_gate_in_tx(&mut tx, realm_id, MarketGate::Trading)
+                .await?;
+        }
         self.engine
             .check_breakers_in_tx(&mut tx, realm_id, false, &[actor_account], &[])
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .await?;
 
         let sql = self.engine.sql(
             "SELECT instance_id, realm_id, template_id, account_id, character_id, container_id, \
                     quantity, binding_policy, lock_kind, lock_ref, lock_expires_at, version, metadata \
              FROM {{S}}.item_instances WHERE realm_id = $1 AND instance_id = $2",
         );
-        let row = sqlx::query(&sql)
+        let row = stmt::query(&sql)
             .bind(realm_id.as_str())
             .bind(instance_id.as_uuid())
             .fetch_optional(&mut *tx)
             .await
-            .map_err(crate::error::map_sqlx_error)?
+            .map_err(map_sqlx_error)?
             .ok_or_else(|| EconomyError::NotFound {
                 entity_type: "item".to_string(),
                 entity_id: instance_id.to_string(),
             })?;
-        let item = decode_item_row(&row).map_err(unwrap_non_retryable)?;
+        let item = decode_item_row(&row)?;
         if &item.account_id != actor_account {
             return Err(EconomyError::UnauthorizedOwner {
                 entity_id: instance_id.to_string(),
@@ -313,28 +339,29 @@ impl PlayerOps<'_> {
         item.ensure_unlocked(now)?;
         self.engine
             .check_breakers_in_tx(&mut tx, realm_id, false, &[], &[&item.template_id])
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .await?;
         let rule = self
             .engine
             .load_template_rule_in_tx(&mut tx, realm_id, &item.template_id)
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .await?;
         validate_transfer_binding(&item, to_account, to_character, rule.as_ref())?;
-        tx.commit().await.map_err(crate::error::map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
 
-        Ok(PreparedTransferToken {
-            token_id: PreparedTokenId::new_v7(now),
-            realm_id: realm_id.clone(),
-            instance_id,
-            expected_version: item.version,
-            expected_from_account: actor_account.clone(),
-            to_account: to_account.clone(),
-            to_character: to_character.cloned(),
-            to_container: to_container.clone(),
-            issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+        self.engine
+            .sign_token(PreparedTransferToken {
+                token_id: PreparedTokenId::new_v7(now),
+                realm_id: realm_id.clone(),
+                instance_id,
+                expected_version: item.version,
+                expected_from_account: actor_account.clone(),
+                to_account: to_account.clone(),
+                to_character: to_character.cloned(),
+                to_container: to_container.clone(),
+                issued_at: now,
+                expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+                signature: String::new(),
+            })
+            .await
     }
 
     /// Commits a prepared optimistic transfer token, re-checking token TTL and item version in-tx.
@@ -343,6 +370,7 @@ impl PlayerOps<'_> {
         token: &PreparedTransferToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<ItemInstance> {
+        self.engine.verify_token(token).await?;
         self.transfer_item_inner(
             &token.realm_id,
             &token.expected_from_account,
@@ -423,7 +451,7 @@ impl PlayerOps<'_> {
                          SET quantity = $2, lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(instance_id.as_uuid())
                         .bind(remaining)
                         .execute(&mut *tx)
@@ -435,7 +463,7 @@ impl PlayerOps<'_> {
                           quantity, binding_policy, lock_kind, lock_ref, lock_expires_at, version, metadata) \
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, 1, $9)",
                     );
-                    sqlx::query(&ins)
+                    stmt::query(&ins)
                         .bind(child_id.as_uuid())
                         .bind(item.realm_id.as_str())
                         .bind(item.template_id.as_str())
@@ -607,7 +635,7 @@ impl PlayerOps<'_> {
                     let del = self
                         .engine
                         .sql("DELETE FROM {{S}}.item_instances WHERE instance_id = $1");
-                    sqlx::query(&del)
+                    stmt::query(&del)
                         .bind(source_id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
@@ -617,7 +645,7 @@ impl PlayerOps<'_> {
                          SET quantity = $2, lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(target_id.as_uuid())
                         .bind(combined)
                         .execute(&mut *tx)
@@ -670,6 +698,8 @@ impl PlayerOps<'_> {
         patch: MetadataPatch,
         idempotency_key: &IdempotencyKey,
     ) -> Result<ItemInstance> {
+        let (MetadataPatch::Replace(value) | MetadataPatch::MergePatch(value)) = &patch;
+        validate_metadata("metadata", value)?;
         let payload = json!({
             "realm_id": realm_id, "actor": actor_account, "instance_id": instance_id,
             "expected_version": expected_version, "affect_quantity": affect_quantity, "patch": &patch
@@ -737,7 +767,7 @@ impl PlayerOps<'_> {
                              SET metadata = $2, lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                              WHERE instance_id = $1",
                         );
-                        sqlx::query(&upd)
+                        stmt::query(&upd)
                             .bind(instance_id.as_uuid())
                             .bind(&new_meta)
                             .execute(&mut *tx)
@@ -780,7 +810,7 @@ impl PlayerOps<'_> {
                              SET quantity = $2, lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                              WHERE instance_id = $1",
                         );
-                        sqlx::query(&upd)
+                        stmt::query(&upd)
                             .bind(instance_id.as_uuid())
                             .bind(remaining)
                             .execute(&mut *tx)
@@ -792,7 +822,7 @@ impl PlayerOps<'_> {
                               quantity, binding_policy, lock_kind, lock_ref, lock_expires_at, version, metadata) \
                              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, 1, $9)",
                         );
-                        sqlx::query(&ins)
+                        stmt::query(&ins)
                             .bind(child_id.as_uuid())
                             .bind(item.realm_id.as_str())
                             .bind(item.template_id.as_str())
@@ -883,14 +913,7 @@ impl PlayerOps<'_> {
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, false, &[actor_account], &[])
                         .await?;
-                    if *kind_ref == LockKind::Trade || *kind_ref == LockKind::Auction {
-                        return Err(TxFailure::Domain(EconomyError::InvalidInput {
-                            field: "lock_kind".to_string(),
-                            reason:
-                                "use add_trade_item or create_auction to place trade/auction locks"
-                                    .to_string(),
-                        }));
-                    }
+                    let kind = kind_ref.clone().for_custom_lock()?;
                     if let Some(exp) = expires_at
                         && exp <= now
                     {
@@ -935,9 +958,9 @@ impl PlayerOps<'_> {
                          SET lock_kind = $2, lock_ref = $3, lock_expires_at = $4, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(instance_id.as_uuid())
-                        .bind(kind_ref.to_db_str())
+                        .bind(kind.to_db_str())
                         .bind(lock_ref.as_str())
                         .bind(expires_at)
                         .execute(&mut *tx)
@@ -945,7 +968,7 @@ impl PlayerOps<'_> {
 
                     let mut updated = item;
                     updated.lock = Some(ItemLock {
-                        kind: kind_ref.clone(),
+                        kind,
                         lock_ref: lock_ref.clone(),
                         expires_at,
                     });
@@ -966,6 +989,118 @@ impl PlayerOps<'_> {
                             EventType::ItemLocked,
                             None,
                             None,
+                            Some(item_event_snapshot(&updated, subj)),
+                            &[
+                                EntityRef::new(EntityType::Item, instance_id.to_string()),
+                                EntityRef::new(EntityType::Account, subj_str.clone()),
+                            ],
+                            now,
+                        )
+                        .await?;
+                    Ok((tx, updated))
+                },
+            )
+            .await
+    }
+
+    /// Binds a bind-on-equip item to the character equipping it. Call it when the item is equipped.
+    ///
+    /// Equipping an item already bound to `character_id` again changes nothing. An item held in an
+    /// account-wide container is assigned to the character.
+    pub async fn bind_item(
+        &self,
+        realm_id: &RealmId,
+        actor_account: &AccountId,
+        instance_id: InstanceId,
+        character_id: &CharacterId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<ItemInstance> {
+        let payload = json!({
+            "realm_id": realm_id, "actor": actor_account, "instance_id": instance_id,
+            "character_id": character_id
+        });
+        self.engine
+            .run_idempotent_player_op(
+                "bind_item",
+                realm_id,
+                idempotency_key,
+                &payload,
+                actor_account,
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                |mut tx, now, tx_id, corr| async move {
+                    self.engine
+                        .check_breakers_in_tx(&mut tx, realm_id, false, &[actor_account], &[])
+                        .await?;
+                    let mut locked = self
+                        .engine
+                        .lock_items_ordered_in_tx(&mut tx, realm_id, &[instance_id])
+                        .await?;
+                    let item = locked
+                        .remove(&instance_id)
+                        .ok_or_else(|| EconomyError::NotFound {
+                            entity_type: "item".to_string(),
+                            entity_id: instance_id.to_string(),
+                        })?;
+                    if &item.account_id != actor_account {
+                        return Err(TxFailure::Domain(EconomyError::UnauthorizedOwner {
+                            entity_id: instance_id.to_string(),
+                            expected_account: item.account_id.to_string(),
+                            actual_account: actor_account.to_string(),
+                        }));
+                    }
+                    self.engine
+                        .check_breakers_in_tx(&mut tx, realm_id, false, &[], &[&item.template_id])
+                        .await?;
+                    item.ensure_unlocked(now)?;
+                    let rule = self
+                        .engine
+                        .load_template_rule_in_tx(&mut tx, realm_id, &item.template_id)
+                        .await?;
+                    if !validate_bind_on_equip(&item, character_id, rule.as_ref())? {
+                        return Ok((tx, item));
+                    }
+
+                    let subj = self
+                        .engine
+                        .ensure_subject_in_tx(&mut tx, realm_id, actor_account, now)
+                        .await?;
+                    self.engine
+                        .emit_lazy_unlock_if_expired_in_tx(&mut tx, &item, subj, tx_id, corr, now)
+                        .await?;
+                    let before = item_event_snapshot(&item, subj);
+                    let mut updated = item;
+                    updated.binding_policy = BindingPolicy::CharacterBound;
+                    updated.character_id = Some(character_id.clone());
+                    updated.lock = None;
+                    updated.version += 1;
+                    stmt::query(&self.engine.sql(
+                        "UPDATE {{S}}.item_instances \
+                         SET binding_policy = $2, character_id = $3, \
+                             lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
+                         WHERE instance_id = $1",
+                    ))
+                    .bind(instance_id.as_uuid())
+                    .bind(updated.binding_policy.as_str())
+                    .bind(character_id.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+
+                    let subj_str = subj.to_string();
+                    self.engine
+                        .append_event_in_tx(
+                            &mut tx,
+                            realm_id,
+                            tx_id,
+                            corr,
+                            None,
+                            Some(idempotency_key),
+                            Some(&subj_str),
+                            Some(character_id),
+                            EventSource::PlayerRpc,
+                            EventType::ItemBound,
+                            None,
+                            Some(before),
                             Some(item_event_snapshot(&updated, subj)),
                             &[
                                 EntityRef::new(EntityType::Item, instance_id.to_string()),
@@ -1044,7 +1179,7 @@ impl PlayerOps<'_> {
                          SET lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(instance_id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
@@ -1126,7 +1261,13 @@ impl PlayerOps<'_> {
                         }));
                     }
                     self.engine
-                        .check_breakers_in_tx(&mut tx, realm_id, false, &[from_account], &[])
+                        .check_breakers_in_tx(
+                            &mut tx,
+                            realm_id,
+                            from_account != to_account,
+                            &[from_account],
+                            &[],
+                        )
                         .await?;
 
                     let from_subj = self
@@ -1150,7 +1291,7 @@ impl PlayerOps<'_> {
                            AND currency_id = $4 AND balance > 0 \
                            AND (expires_at IS NULL OR expires_at > $5)",
                     );
-                    let cand_rows = sqlx::query(&cand_sql)
+                    let cand_rows = stmt::query(&cand_sql)
                         .bind(realm_id.as_str())
                         .bind(&from_owner)
                         .bind(from_character.map(CharacterId::as_str))
@@ -1200,7 +1341,7 @@ impl PlayerOps<'_> {
                          ORDER BY account_key ASC \
                          FOR UPDATE",
                     );
-                    let rows = sqlx::query(&lock_sql)
+                    let rows = stmt::query(&lock_sql)
                         .bind(realm_id.as_str())
                         .bind(currency_id.as_str())
                         .bind(&from_owner)
@@ -1304,8 +1445,12 @@ impl PlayerOps<'_> {
             .await
     }
 
-    /// Opens a revision-locked P2P trade session enforcing open-trade caps via sorted
-    /// participant advisory locks and delivering items into the default receive container.
+    /// Opens a revision-locked P2P trade session delivering items into the default receive
+    /// container.
+    ///
+    /// `ttl` may not exceed `PgConfig::max_trade_ttl`. The trade occupies a slot of the
+    /// initiator's open-trade cap at once, and one of the counterparty's from their first offer
+    /// or confirmation.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_trade(
         &self,
@@ -1372,61 +1517,16 @@ impl PlayerOps<'_> {
                         )
                         .await?;
 
-                    // Acquire sorted per-participant advisory locks BEFORE counting active open
-                    // trades so concurrent open_trade calls cannot bypass max_open_trades!
-                    let mut cap_purposes = vec![
-                        format!(
-                            "open_trade_cap:{realm_id}:{initiator_account}:{}",
-                            initiator_character.map_or("_", CharacterId::as_str)
-                        ),
-                        format!(
-                            "open_trade_cap:{realm_id}:{counterparty_account}:{}",
-                            counterparty_character.map_or("_", CharacterId::as_str)
-                        ),
-                    ];
-                    cap_purposes.sort();
-                    cap_purposes.dedup();
-                    for purpose in &cap_purposes {
-                        let lock_key = advisory_lock_key(&self.engine.config.schema, purpose);
-                        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                            .bind(lock_key)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-
-                    let cap = self.engine.config.max_open_trades_per_character;
-                    let init_open = self
-                        .count_open_trades_in_tx(
-                            &mut tx,
-                            realm_id,
-                            initiator_account,
-                            initiator_character,
-                            now,
-                        )
-                        .await?;
-                    if init_open >= cap {
-                        return Err(TxFailure::Domain(EconomyError::CapExceeded {
-                            cap: "max_open_trades".to_string(),
-                            limit: cap,
-                            current: init_open + 1,
-                        }));
-                    }
-                    let other_open = self
-                        .count_open_trades_in_tx(
-                            &mut tx,
-                            realm_id,
-                            counterparty_account,
-                            counterparty_character,
-                            now,
-                        )
-                        .await?;
-                    if other_open >= cap {
-                        return Err(TxFailure::Domain(EconomyError::CapExceeded {
-                            cap: "max_open_trades".to_string(),
-                            limit: cap,
-                            current: other_open + 1,
-                        }));
-                    }
+                    let expires_at =
+                        trade_deadline(now, ttl, self.engine.config.max_trade_ttl)?;
+                    self.claim_trade_slot_in_tx(
+                        &mut tx,
+                        realm_id,
+                        initiator_account,
+                        initiator_character,
+                        now,
+                    )
+                    .await?;
 
                     let trade_id = TradeId::new_v7(now);
                     let session = TradeSession::open(
@@ -1439,7 +1539,7 @@ impl PlayerOps<'_> {
                         counterparty_character.cloned(),
                         counterparty_receive_container.clone(),
                         now,
-                        now + ttl,
+                        expires_at,
                     )?;
 
                     let ins = self.engine.sql(
@@ -1449,7 +1549,7 @@ impl PlayerOps<'_> {
                           counterparty_account_id, counterparty_character_id, counterparty_receive_container, counterparty_confirmed) \
                          VALUES ($1, $2, 1, 'open', $3, $4, $5, $6, $7, FALSE, $8, $9, $10, FALSE)",
                     );
-                    sqlx::query(&ins)
+                    stmt::query(&ins)
                         .bind(trade_id.as_uuid())
                         .bind(realm_id.as_str())
                         .bind(session.expires_at)
@@ -1524,7 +1624,7 @@ impl PlayerOps<'_> {
                 actor_account,
                 Some(EntityType::Trade),
                 Some(trade_id.to_string()),
-                |mut tx, now, tx_id, corr| async move {
+                |mut tx, _now, tx_id, corr| async move {
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, true, &[actor_account], &[])
                         .await?;
@@ -1534,6 +1634,7 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
                     let is_init = trade.side_index(actor_account)?;
                     let actor_char = if is_init {
                         trade.initiator.character_id.clone()
@@ -1574,6 +1675,8 @@ impl PlayerOps<'_> {
                         rule.as_ref(),
                     )?;
 
+                    self.ensure_may_engage_in_tx(&mut tx, &trade, actor_account, now)
+                        .await?;
                     let mutation = trade.add_item(actor_account, instance_id, now)?;
                     let side_str = if is_init { "initiator" } else { "counterparty" };
 
@@ -1590,7 +1693,7 @@ impl PlayerOps<'_> {
                          SET lock_kind = 'trade', lock_ref = $2, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&lock_sql)
+                    stmt::query(&lock_sql)
                         .bind(instance_id.as_uuid())
                         .bind(trade_id.to_string())
                         .execute(&mut *tx)
@@ -1599,7 +1702,7 @@ impl PlayerOps<'_> {
                     let ins_offer = self.engine.sql(
                         "INSERT INTO {{S}}.trade_item_offers (trade_id, side, instance_id) VALUES ($1, $2, $3)",
                     );
-                    sqlx::query(&ins_offer)
+                    stmt::query(&ins_offer)
                         .bind(trade_id.as_uuid())
                         .bind(side_str)
                         .bind(instance_id.as_uuid())
@@ -1608,12 +1711,14 @@ impl PlayerOps<'_> {
 
                     let upd_trade = self.engine.sql(
                         "UPDATE {{S}}.trade_sessions \
-                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE \
+                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE, \
+                             counterparty_engaged = $3 \
                          WHERE trade_id = $1",
                     );
-                    sqlx::query(&upd_trade)
+                    stmt::query(&upd_trade)
                         .bind(trade_id.as_uuid())
                         .bind(trade.revision)
+                        .bind(trade.counterparty.engaged)
                         .execute(&mut *tx)
                         .await?;
 
@@ -1686,7 +1791,7 @@ impl PlayerOps<'_> {
                 actor_account,
                 Some(EntityType::Trade),
                 Some(trade_id.to_string()),
-                |mut tx, now, tx_id, corr| async move {
+                |mut tx, _now, tx_id, corr| async move {
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, true, &[actor_account], &[])
                         .await?;
@@ -1695,6 +1800,7 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
                     let mutation = trade.remove_item(actor_account, instance_id, now)?;
 
                     let _locked = self
@@ -1705,7 +1811,7 @@ impl PlayerOps<'_> {
                     let del_offer = self.engine.sql(
                         "DELETE FROM {{S}}.trade_item_offers WHERE trade_id = $1 AND instance_id = $2",
                     );
-                    sqlx::query(&del_offer)
+                    stmt::query(&del_offer)
                         .bind(trade_id.as_uuid())
                         .bind(instance_id.as_uuid())
                         .execute(&mut *tx)
@@ -1716,19 +1822,21 @@ impl PlayerOps<'_> {
                          SET lock_kind = NULL, lock_ref = NULL, lock_expires_at = NULL, version = version + 1 \
                          WHERE instance_id = $1",
                     );
-                    sqlx::query(&unlock_sql)
+                    stmt::query(&unlock_sql)
                         .bind(instance_id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
 
                     let upd_trade = self.engine.sql(
                         "UPDATE {{S}}.trade_sessions \
-                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE \
+                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE, \
+                             counterparty_engaged = $3 \
                          WHERE trade_id = $1",
                     );
-                    sqlx::query(&upd_trade)
+                    stmt::query(&upd_trade)
                         .bind(trade_id.as_uuid())
                         .bind(trade.revision)
+                        .bind(trade.counterparty.engaged)
                         .execute(&mut *tx)
                         .await?;
 
@@ -1810,7 +1918,7 @@ impl PlayerOps<'_> {
                 actor_account,
                 Some(EntityType::Trade),
                 Some(trade_id.to_string()),
-                |mut tx, now, tx_id, corr| async move {
+                |mut tx, _now, tx_id, corr| async move {
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, true, &[actor_account], &[])
                         .await?;
@@ -1819,6 +1927,7 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
                     let is_init = trade.side_index(actor_account)?;
                     let side_str = if is_init { "initiator" } else { "counterparty" };
                     let actor_char = if is_init {
@@ -1826,6 +1935,10 @@ impl PlayerOps<'_> {
                     } else {
                         trade.counterparty.character_id.clone()
                     };
+                    if amount > 0 {
+                        self.ensure_may_engage_in_tx(&mut tx, &trade, actor_account, now)
+                            .await?;
+                    }
                     let (prev_amt, mutation) =
                         trade.set_currency(actor_account, currency_id.clone(), amount, now)?;
 
@@ -1865,7 +1978,7 @@ impl PlayerOps<'_> {
                              ORDER BY account_key ASC \
                              FOR UPDATE",
                         );
-                        let rows = sqlx::query(&lock_sql)
+                        let rows = stmt::query(&lock_sql)
                             .bind(&escrow_key)
                             .bind(realm_id.as_str())
                             .bind(&actor_owner)
@@ -1887,13 +2000,14 @@ impl PlayerOps<'_> {
                         }
 
                         if delta > 0 {
-                            let splits = plan_spend_split(
+                            let splits = plan_spend_split_outliving(
                                 &sender_buckets,
                                 actor_account,
                                 currency_id,
                                 delta,
                                 priority,
                                 now,
+                                Some(trade.expires_at),
                             )?;
                             let mut postings = Vec::with_capacity(splits.len() + 1);
                             for leg in &splits {
@@ -1943,7 +2057,7 @@ impl PlayerOps<'_> {
                                 &mut trade.counterparty
                             };
                             let legs_entry = side.escrow_legs.entry(currency_id.clone()).or_default();
-                            let refund_legs = take_refund_legs(legs_entry, refund)?;
+                            let refund_legs = take_refund_legs_by_priority(legs_entry, refund, priority)?;
                             let remaining_legs = legs_entry.clone();
                             if legs_entry.is_empty() {
                                 side.escrow_legs.remove(currency_id);
@@ -1960,7 +2074,7 @@ impl PlayerOps<'_> {
                                     delta: leg.amount,
                                 });
                             }
-                            let batches = vec![(currency_id.clone(), postings)];
+                            let batches = vec![(currency_id.clone(), redirect_refunds(&locked_map, postings))];
                             self.engine
                                 .apply_postings_on_locked_in_tx(
                                     &mut tx,
@@ -1989,7 +2103,7 @@ impl PlayerOps<'_> {
                             "DELETE FROM {{S}}.trade_currency_offers \
                              WHERE trade_id = $1 AND side = $2 AND currency_id = $3",
                         );
-                        sqlx::query(&del)
+                        stmt::query(&del)
                             .bind(trade_id.as_uuid())
                             .bind(side_str)
                             .bind(currency_id.as_str())
@@ -2001,7 +2115,7 @@ impl PlayerOps<'_> {
                              VALUES ($1, $2, $3, $4) \
                              ON CONFLICT (trade_id, side, currency_id) DO UPDATE SET amount = EXCLUDED.amount",
                         );
-                        sqlx::query(&upsert)
+                        stmt::query(&upsert)
                             .bind(trade_id.as_uuid())
                             .bind(side_str)
                             .bind(currency_id.as_str())
@@ -2012,12 +2126,14 @@ impl PlayerOps<'_> {
 
                     let upd_trade = self.engine.sql(
                         "UPDATE {{S}}.trade_sessions \
-                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE \
+                         SET revision = $2, initiator_confirmed = FALSE, counterparty_confirmed = FALSE, \
+                             counterparty_engaged = $3 \
                          WHERE trade_id = $1",
                     );
-                    sqlx::query(&upd_trade)
+                    stmt::query(&upd_trade)
                         .bind(trade_id.as_uuid())
                         .bind(trade.revision)
+                        .bind(trade.counterparty.engaged)
                         .execute(&mut *tx)
                         .await?;
 
@@ -2087,7 +2203,7 @@ impl PlayerOps<'_> {
                 actor_account,
                 Some(EntityType::Trade),
                 Some(trade_id.to_string()),
-                |mut tx, now, tx_id, corr| async move {
+                |mut tx, _now, tx_id, corr| async move {
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, true, &[actor_account], &[])
                         .await?;
@@ -2096,17 +2212,22 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
+                    self.ensure_may_engage_in_tx(&mut tx, &trade, actor_account, now)
+                        .await?;
                     trade.confirm(actor_account, expected_revision, now)?;
 
                     let upd = self.engine.sql(
                         "UPDATE {{S}}.trade_sessions \
-                         SET initiator_confirmed = $2, counterparty_confirmed = $3 \
+                         SET initiator_confirmed = $2, counterparty_confirmed = $3, \
+                             counterparty_engaged = $4 \
                          WHERE trade_id = $1",
                     );
-                    sqlx::query(&upd)
+                    stmt::query(&upd)
                         .bind(trade_id.as_uuid())
                         .bind(trade.initiator.confirmed)
                         .bind(trade.counterparty.confirmed)
+                        .bind(trade.counterparty.engaged)
                         .execute(&mut *tx)
                         .await?;
 
@@ -2153,24 +2274,25 @@ impl PlayerOps<'_> {
         trade_id: TradeId,
         expected_revision: i64,
     ) -> Result<PreparedTradeCommitToken> {
-        let (mut tx, now) = self.engine.begin_tx().await.map_err(unwrap_non_retryable)?;
+        let (mut tx, now) = self.engine.begin_read_tx().await?;
         self.engine
-            .check_breakers_in_tx(&mut tx, realm_id, true, &[], &[])
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .check_gate_in_tx(&mut tx, realm_id, MarketGate::Trading)
+            .await?;
 
         let sql = self.engine.sql(
-            "SELECT trade_id, realm_id, revision, status, expires_at, created_at, \
-                    initiator_account_id, initiator_character_id, initiator_receive_container, initiator_confirmed, \
-                    counterparty_account_id, counterparty_character_id, counterparty_receive_container, counterparty_confirmed \
-             FROM {{S}}.trade_sessions WHERE realm_id = $1 AND trade_id = $2",
+            &[
+                "SELECT ",
+                TRADE_COLUMNS,
+                " FROM {{S}}.trade_sessions WHERE realm_id = $1 AND trade_id = $2",
+            ]
+            .concat(),
         );
-        let row = sqlx::query(&sql)
+        let row = stmt::query(&sql)
             .bind(realm_id.as_str())
             .bind(trade_id.as_uuid())
             .fetch_optional(&mut *tx)
             .await
-            .map_err(crate::error::map_sqlx_error)?
+            .map_err(map_sqlx_error)?
             .ok_or_else(|| EconomyError::NotFound {
                 entity_type: "trade".to_string(),
                 entity_id: trade_id.to_string(),
@@ -2178,8 +2300,7 @@ impl PlayerOps<'_> {
         let trade = self
             .engine
             .hydrate_trade_offers_in_tx(&mut tx, &row)
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .await?;
         trade.validate_commit(expected_revision, now)?;
         self.engine
             .check_breakers_in_tx(
@@ -2189,8 +2310,7 @@ impl PlayerOps<'_> {
                 &[&trade.initiator.account_id, &trade.counterparty.account_id],
                 &[],
             )
-            .await
-            .map_err(unwrap_non_retryable)?;
+            .await?;
 
         let mut item_versions = BTreeMap::new();
         let ids: Vec<uuid::Uuid> = trade
@@ -2205,32 +2325,32 @@ impl PlayerOps<'_> {
                 "SELECT instance_id, version FROM {{S}}.item_instances \
                  WHERE realm_id = $1 AND instance_id = ANY($2)",
             );
-            for r in sqlx::query(&v_sql)
+            for r in stmt::query(&v_sql)
                 .bind(realm_id.as_str())
                 .bind(&ids)
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(crate::error::map_sqlx_error)?
+                .map_err(map_sqlx_error)?
             {
-                let iid = InstanceId::from_uuid(
-                    r.try_get("instance_id")
-                        .map_err(crate::error::map_sqlx_error)?,
-                );
-                let ver: i64 = r.try_get("version").map_err(crate::error::map_sqlx_error)?;
+                let iid = InstanceId::from_uuid(r.try_get("instance_id").map_err(map_sqlx_error)?);
+                let ver: i64 = r.try_get("version").map_err(map_sqlx_error)?;
                 item_versions.insert(iid, ver);
             }
         }
-        tx.commit().await.map_err(crate::error::map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
 
-        Ok(PreparedTradeCommitToken {
-            token_id: PreparedTokenId::new_v7(now),
-            realm_id: realm_id.clone(),
-            trade_id,
-            expected_revision,
-            item_versions,
-            issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+        self.engine
+            .sign_token(PreparedTradeCommitToken {
+                token_id: PreparedTokenId::new_v7(now),
+                realm_id: realm_id.clone(),
+                trade_id,
+                expected_revision,
+                item_versions,
+                issued_at: now,
+                expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+                signature: String::new(),
+            })
+            .await
     }
 
     /// Atomically commits a confirmed trade at `expected_revision`, moving items into each
@@ -2262,6 +2382,7 @@ impl PlayerOps<'_> {
         token: &PreparedTradeCommitToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<TradeSession> {
+        self.engine.verify_token(token).await?;
         self.commit_trade_with_hook_inner(
             &token.realm_id,
             actor_account,
@@ -2276,6 +2397,11 @@ impl PlayerOps<'_> {
 
     /// Atomically commits a trade while executing an in-transaction studio sidecar-table hook
     /// (`&mut PgConnection`) so game-specific sidecar tables update in the exact same SQL transaction.
+    ///
+    /// The hook can run more than once: when PostgreSQL reports a deadlock or serialization
+    /// failure, the transaction rolls back and is repeated from the start. Everything written
+    /// through the given connection rolls back too, so keep the effects there; anything else
+    /// (network calls, files, in-memory state) must tolerate being repeated or undone.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_trade_with_hook<F>(
         &self,
@@ -2293,6 +2419,7 @@ impl PlayerOps<'_> {
             &BTreeMap<InstanceId, ItemInstance>,
         ) -> Result<()>,
     {
+        self.engine.prepare_partitions_for_hook().await;
         self.commit_trade_with_hook_inner(
             realm_id,
             actor_account,
@@ -2339,6 +2466,9 @@ impl PlayerOps<'_> {
                 |mut tx, now, tx_id, corr| async move {
                     if let Some(tok) = prepared_token {
                         tok.ensure_valid_at(now)?;
+                        self.engine
+                            .spend_token_in_tx(&mut tx, tok.token_id, tok.expires_at)
+                            .await?;
                     }
                     self.engine
                         .check_breakers_in_tx(&mut tx, realm_id, true, &[], &[])
@@ -2352,8 +2482,8 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
                     trade.side_index(actor_account)?;
-                    trade.validate_commit(expected_revision, now)?;
                     self.engine
                         .check_breakers_in_tx(
                             &mut tx,
@@ -2363,6 +2493,8 @@ impl PlayerOps<'_> {
                             &[],
                         )
                         .await?;
+
+                    trade.validate_commit(expected_revision, now)?;
 
                     let all_item_ids: Vec<InstanceId> = trade
                         .initiator
@@ -2376,26 +2508,7 @@ impl PlayerOps<'_> {
                         .lock_items_ordered_in_tx(&mut tx, realm_id, &all_item_ids)
                         .await?;
 
-                    if let Some(tok) = prepared_token {
-                        for (&iid, &exp_ver) in &tok.item_versions {
-                            let actual = locked_items.get(&iid).map_or(-1, |i| i.version);
-                            if actual != exp_ver {
-                                return Err(TxFailure::Domain(EconomyError::StaleVersion {
-                                    entity_id: iid.to_string(),
-                                    expected: exp_ver,
-                                    actual,
-                                }));
-                            }
-                        }
-                    }
-
-                    // Re-verify locks, frozen templates, and live-patched binding rules for every offered item.
-                    let template_refs: Vec<&trademaster_domain::TemplateId> =
-                        locked_items.values().map(|i| &i.template_id).collect();
-                    self.engine
-                        .check_breakers_in_tx(&mut tx, realm_id, false, &[], &template_refs)
-                        .await?;
-
+                    // Re-verify versions, locks, frozen templates, and live-patched binding rules.
                     let mut move_plan: Vec<(
                         InstanceId,
                         &AccountId,
@@ -2419,6 +2532,16 @@ impl PlayerOps<'_> {
                             entity_type: "item".to_string(),
                             entity_id: iid.to_string(),
                         })?;
+                        if let Some(&expected) =
+                            prepared_token.and_then(|tok| tok.item_versions.get(&iid))
+                            && item.version != expected
+                        {
+                            return Err(TxFailure::Domain(EconomyError::StaleVersion {
+                                entity_id: iid.to_string(),
+                                expected,
+                                actual: item.version,
+                            }));
+                        }
                         let expected_ref = trade_id.to_string();
                         let lock_ok = item.lock.as_ref().is_some_and(|l| {
                             l.kind == LockKind::Trade && l.lock_ref.as_str() == expected_ref
@@ -2460,7 +2583,7 @@ impl PlayerOps<'_> {
                          WHERE instance_id = $1",
                     );
                     for (iid, dest_acc, dest_char, dest_container) in move_plan {
-                        sqlx::query(&move_sql)
+                        stmt::query(&move_sql)
                             .bind(iid.as_uuid())
                             .bind(dest_acc.as_str())
                             .bind(dest_char.map(CharacterId::as_str))
@@ -2522,6 +2645,8 @@ impl PlayerOps<'_> {
                                 "after_owner_subject_id": to_subj,
                                 "before_character_id": &item.character_id,
                                 "before_container_id": &item.container_id,
+                                "before_binding_policy": item.binding_policy,
+                                "before_version": item.version,
                             }));
                         }
                     }
@@ -2532,6 +2657,7 @@ impl PlayerOps<'_> {
                     let mut by_currency: BTreeMap<CurrencyId, Vec<CurrencyPosting>> =
                         BTreeMap::new();
                     let mut currency_transfers = Vec::new();
+                    let times = trade.settlement_times(now);
                     for (from_side, to_side, from_subj, to_subj, to_owner) in [
                         (&trade.initiator, &trade.counterparty, init_subj, other_subj, &other_owner),
                         (&trade.counterparty, &trade.initiator, other_subj, init_subj, &init_owner),
@@ -2548,25 +2674,17 @@ impl PlayerOps<'_> {
                                 delta: -total,
                             });
                             for leg in legs {
-                                let dest_key = player_currency_account_key(
-                                    realm_id,
-                                    to_owner,
-                                    to_side.character_id.as_ref(),
-                                    cur,
-                                    leg.bucket,
-                                    leg.expires_at,
-                                );
-                                self.engine
-                                    .ensure_currency_account_in_tx(
+                                let dest_key = self
+                                    .engine
+                                    .ensure_proceeds_account_in_tx(
                                         &mut tx,
-                                        &dest_key,
                                         realm_id,
                                         to_owner,
                                         to_side.character_id.as_ref(),
                                         cur,
                                         leg.bucket,
                                         leg.expires_at,
-                                        false,
+                                        &times,
                                     )
                                     .await?;
                                 currency_transfers.push(json!({
@@ -2594,7 +2712,7 @@ impl PlayerOps<'_> {
                     let del_legs = self
                         .engine
                         .sql("DELETE FROM {{S}}.trade_currency_escrow_legs WHERE trade_id = $1");
-                    sqlx::query(&del_legs)
+                    stmt::query(&del_legs)
                         .bind(trade_id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
@@ -2602,7 +2720,7 @@ impl PlayerOps<'_> {
                     let upd_trade = self
                         .engine
                         .sql("UPDATE {{S}}.trade_sessions SET status = 'committed' WHERE trade_id = $1");
-                    sqlx::query(&upd_trade)
+                    stmt::query(&upd_trade)
                         .bind(trade_id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
@@ -2684,17 +2802,18 @@ impl PlayerOps<'_> {
                 actor_account,
                 Some(EntityType::Trade),
                 Some(trade_id.to_string()),
-                |mut tx, now, tx_id, corr| async move {
+                |mut tx, _now, tx_id, corr| async move {
                     let trade = self
                         .engine
                         .lock_trade_in_tx(&mut tx, realm_id, trade_id)
                         .await?;
+                    let now = self.engine.refresh_now(&mut tx).await?;
                     trade.side_index(actor_account)?;
                     if trade.status != TradeStatus::Open {
                         return Err(TxFailure::Domain(EconomyError::InvalidTradeState {
                             trade_id,
                             state: trade.status,
-                            action: "cancel".to_string(),
+                            action: "cancel_trade".to_string(),
                         }));
                     }
 
@@ -2724,36 +2843,66 @@ impl PlayerOps<'_> {
             .await
     }
 
-    async fn count_open_trades_in_tx(
+    /// Fails if `(account_id, character_id)` cannot take part in one more open trade.
+    ///
+    /// Everyone who would occupy a slot of the same participant takes the same advisory lock
+    /// until they commit, so two of them cannot both count before either is visible. It is taken
+    /// after trade and item rows and before currency accounts.
+    async fn claim_trade_slot_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         realm_id: &RealmId,
         account_id: &AccountId,
         character_id: Option<&CharacterId>,
         now: DateTime<Utc>,
-    ) -> TxResult<i64> {
-        let sql = self.engine.sql(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM {{S}}.trade_sessions \
-             WHERE realm_id = $1 AND status = 'open' AND expires_at > $2 \
-               AND ( \
-                    (initiator_account_id = $3 AND (($4::TEXT IS NULL AND initiator_character_id IS NULL) OR initiator_character_id = $4)) \
-                 OR (counterparty_account_id = $3 AND (($4::TEXT IS NULL AND counterparty_character_id IS NULL) OR counterparty_character_id = $4)) \
-               )",
-        );
-        let row = sqlx::query(&sql)
-            .bind(realm_id.as_str())
-            .bind(now)
-            .bind(account_id.as_str())
-            .bind(character_id.map(CharacterId::as_str))
-            .fetch_one(&mut **tx)
+    ) -> TxResult<()> {
+        let purpose = json!(["open_trade_cap", realm_id, account_id, character_id]).to_string();
+        stmt::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(advisory_lock_key(&self.engine.config.schema, &purpose))
+            .execute(&mut **tx)
             .await?;
-        Ok(row.try_get("cnt")?)
+        let open: i64 = stmt::query_scalar(&self.engine.sql(
+            "SELECT COUNT(*)::BIGINT FROM {{S}}.trade_sessions \
+             WHERE realm_id = $1 AND status = 'open' AND expires_at > $2 \
+               AND ((initiator_account_id = $3 AND initiator_character_id IS NOT DISTINCT FROM $4) \
+                 OR (counterparty_account_id = $3 AND counterparty_character_id IS NOT DISTINCT FROM $4 \
+                     AND counterparty_engaged))",
+        ))
+        .bind(realm_id.as_str())
+        .bind(now)
+        .bind(account_id.as_str())
+        .bind(character_id.map(CharacterId::as_str))
+        .fetch_one(&mut **tx)
+        .await?;
+        let limit = self.engine.config.max_open_trades_per_character;
+        if open >= limit {
+            return Err(TxFailure::Domain(EconomyError::CapExceeded {
+                cap: "max_open_trades".to_string(),
+                limit,
+                current: open.saturating_add(1),
+            }));
+        }
+        Ok(())
     }
-}
 
-fn unwrap_non_retryable(err: TxFailure) -> EconomyError {
-    match err {
-        TxFailure::Domain(d) => d,
-        TxFailure::Retryable(m) => EconomyError::Internal { message: m },
+    /// Claims a trade slot if `actor`'s next action is the one that engages them in `trade`.
+    async fn ensure_may_engage_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        trade: &TradeSession,
+        actor: &AccountId,
+        now: DateTime<Utc>,
+    ) -> TxResult<()> {
+        let Some(side) = trade.side_to_engage(actor)? else {
+            return Ok(());
+        };
+        self.claim_trade_slot_in_tx(
+            tx,
+            &trade.realm_id,
+            &side.account_id,
+            side.character_id.as_ref(),
+            now,
+        )
+        .await
     }
 }

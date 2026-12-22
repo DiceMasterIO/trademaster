@@ -1,16 +1,27 @@
 //! Drop-in LiveOps & forensic debugging CLI for Trademaster.
+//!
+//! Results go to stdout; logs, warnings and errors go to stderr.
+
+mod redact;
+mod risk_config;
+mod worker;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
+use redact::{RedactingStderr, Redactor, check_database_url};
+use risk_config::RiskConfigArg;
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::str::FromStr;
 use trademaster_domain::{
     AccountId, AdminContext, BindingPolicy, FlagId, IdempotencyKey, InstanceId, ListingId,
-    OperatorId, ProviderTxId, RealmId, RollbackMode, TemplateId, TemplateRule, TradeId, TxId,
+    OperatorId, ProviderTxId, RealmId, RollbackMode, TemplateId, TradeId, TxId,
 };
-use trademaster_pg::{PartitionArchiveOptions, PgConfig, PgEconomy};
-use trademaster_risk::{RiskConfig, RiskEngine, RiskFlagStatus};
+use trademaster_pg::{PartitionArchiveOptions, PgConfig, PgEconomy, TemplateRulePatch};
+use trademaster_risk::{ContextTags, RiskConfig, RiskEngine, RiskFlagStatus};
+use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -19,8 +30,9 @@ use trademaster_risk::{RiskConfig, RiskEngine, RiskFlagStatus};
     about = "LiveOps, invariant verification, and forensic debugging CLI for Trademaster"
 )]
 struct Cli {
-    /// PostgreSQL connection string (or set DATABASE_URL).
-    #[arg(long, env = "DATABASE_URL")]
+    /// PostgreSQL connection string. Prefer setting DATABASE_URL: arguments are visible to
+    /// other users of the machine.
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     database_url: String,
 
     /// Target PostgreSQL schema namespace (default: ledger).
@@ -35,10 +47,27 @@ struct Cli {
 enum Commands {
     /// Run embedded schema migrations and pre-create weekly partitions.
     Migrate,
+    /// Run sweeps, maintenance, risk polling and baseline refreshes until SIGTERM or SIGINT.
+    Worker(worker::WorkerArgs),
     /// Run global conservation-of-mass and lock/escrow verification under REPEATABLE READ.
     VerifyInvariants,
     /// Write periodic REPEATABLE READ balance checkpoints per (realm, currency).
     Checkpoint,
+    /// Accept current balances where the ledger history proving them was dropped before schema
+    /// version 6. Shows what would change unless `--execute` is given.
+    RebaseLedgerTotals {
+        /// Target realm ID.
+        realm_id: String,
+        /// Operator ID recorded in the audit log.
+        #[arg(long)]
+        operator: String,
+        /// Mandatory justification recorded in the audit log.
+        #[arg(long)]
+        reason: String,
+        /// Apply the adjustments instead of only listing them.
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
     /// Replay a P2P trade timeline interleaving committed events and rejected attempts.
     DebugTrade {
         /// Target realm ID.
@@ -141,24 +170,27 @@ enum Commands {
         #[arg(long)]
         reason: String,
     },
-    /// Set or update live-patch rules for an item template (grandfathering safe).
+    /// Change live-patch rules for an item template. Only the given fields change; a template
+    /// without a rule needs all of them.
     SetTemplateRule {
         /// Target realm ID.
         realm_id: String,
         /// Item template ID.
         template_id: String,
         /// Maximum stack size for new/growing stacks.
-        #[arg(long, default_value_t = 999)]
-        max_stack: i64,
+        #[arg(long)]
+        max_stack: Option<i64>,
         /// Binding policy (`unbound`, `bind_on_equip`, `account_bound`, `character_bound`).
-        #[arg(long, default_value = "unbound")]
-        binding: String,
-        /// Prevent new mints/growth while allowing grandfathered splits/consumes.
-        #[arg(long, default_value_t = false)]
-        retired: bool,
-        /// Emergency freeze blocking all player transfers/trades of this template.
-        #[arg(long, default_value_t = false)]
-        frozen: bool,
+        #[arg(long)]
+        binding: Option<String>,
+        /// Prevent new mints/growth while allowing grandfathered splits/consumes
+        /// (`--retired` means `true`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        retired: Option<bool>,
+        /// Emergency freeze blocking all player transfers/trades of this template
+        /// (`--frozen` means `true`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        frozen: Option<bool>,
         /// Operator ID recorded in the audit log.
         #[arg(long)]
         operator: String,
@@ -231,7 +263,7 @@ enum Commands {
         #[arg(required = true)]
         template_ids: Vec<String>,
         /// Discovery window duration in hours during which FMV asymmetry rules are suppressed.
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(i64).range(0..=87_600))]
         discovery_hours: i64,
         /// Operator ID recorded in the audit log.
         #[arg(long)]
@@ -241,7 +273,11 @@ enum Commands {
         reason: String,
     },
     /// Recompute rolling 10% trimmed-median market price baselines from auction sales history.
-    RefreshBaselines,
+    RefreshBaselines {
+        /// Checked like for `poll-risk`; no threshold changes how prices are computed.
+        #[command(flatten)]
+        config: RiskConfigArg,
+    },
     /// Consume new outbox events through the async anti-RMT risk engine.
     PollRisk {
         /// Consumer cursor ID.
@@ -250,6 +286,8 @@ enum Commands {
         /// Maximum outbox events processed per poll.
         #[arg(long, default_value_t = 200)]
         batch_size: i64,
+        #[command(flatten)]
+        config: RiskConfigArg,
     },
     /// List anti-RMT risk flags for a realm.
     RiskFlags {
@@ -261,6 +299,22 @@ enum Commands {
         /// Maximum flags to return.
         #[arg(long, default_value_t = 100)]
         limit: i64,
+    },
+    /// List events the risk engine could not evaluate, or not completely.
+    RiskDeadLetters {
+        /// Also list those a retry has resolved.
+        #[arg(long)]
+        include_resolved: bool,
+        /// Maximum rows to return (1 to 500).
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+    },
+    /// Evaluate the event of a dead letter again and print the flags it raises.
+    RetryRiskDeadLetter {
+        /// ID as listed by `risk-dead-letters`.
+        dead_letter_id: Uuid,
+        #[command(flatten)]
+        config: RiskConfigArg,
     },
     /// Resolve or triage an anti-RMT risk flag.
     ResolveRiskFlag {
@@ -289,32 +343,143 @@ enum Commands {
         /// Write uncompressed `.ndjson` instead of gzip-compressed `.ndjson.gz`.
         #[arg(long, default_value_t = false)]
         no_gzip: bool,
-        /// Drop detached partition tables ONLY after durable export and SHA-256 verification (requires `--output-dir`).
-        #[arg(long, default_value_t = false)]
+        /// Drop detached partition tables ONLY after durable export and SHA-256 verification.
+        #[arg(long, default_value_t = false, requires_all = ["output_dir", "operator", "reason"])]
         drop_after_export: bool,
         /// Skip exporting partitions that were already detached in an earlier run.
         #[arg(long, default_value_t = false)]
         skip_already_detached: bool,
+        /// Operator ID printed with the result. Required with `--drop-after-export`.
+        #[arg(long, requires = "reason")]
+        operator: Option<String>,
+        /// Justification printed with the result. Required with `--drop-after-export`.
+        #[arg(long, requires = "operator")]
+        reason: Option<String>,
+    },
+    /// Hold a sold or active listing's seller payout until at least the given time. Never
+    /// shortens a hold.
+    ExtendPayoutHold {
+        /// Target realm ID.
+        realm_id: String,
+        /// UUIDv7 auction listing identifier.
+        listing_id: String,
+        /// RFC3339 time before which the payout is not released.
+        #[arg(long)]
+        until: String,
+        /// Operator ID recorded in the audit log.
+        #[arg(long)]
+        operator: String,
+        /// Mandatory justification recorded in the audit log.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Set the release time of a seller payout exactly, earlier or later than before. A past
+    /// time releases a held payout at the next sweep.
+    SetPayoutHold {
+        /// Target realm ID.
+        realm_id: String,
+        /// UUIDv7 auction listing identifier.
+        listing_id: String,
+        /// RFC3339 release time.
+        #[arg(long)]
+        until: String,
+        /// Operator ID recorded in the audit log.
+        #[arg(long)]
+        operator: String,
+        /// Mandatory justification recorded in the audit log.
+        #[arg(long)]
+        reason: String,
+    },
+    /// List outbox consumers and how far behind each is. Events a consumer has not
+    /// acknowledged are never pruned.
+    OutboxConsumers,
+    /// Remove an outbox consumer that will not come back, so pruning can proceed. Events it
+    /// never acknowledged may then be deleted.
+    UnregisterOutboxConsumer {
+        /// Consumer ID as listed by `outbox-consumers`.
+        consumer_id: String,
+        /// Operator ID printed with the result.
+        #[arg(long)]
+        operator: String,
+        /// Justification printed with the result.
+        #[arg(long)]
+        reason: String,
+    },
+    /// List rows that sweeps keep failing to complete.
+    SweepFailures {
+        /// Maximum rows to return (1 to 1000).
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
     },
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+async fn main() -> ExitCode {
+    let mut redactor = Redactor::from_process();
+    let panic_redactor = redactor.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("{}", panic_redactor.redact(&info.to_string()));
+    }));
+
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let text = err.render().to_string();
+            if err.use_stderr() {
+                eprint!("{}", redactor.redact(&text));
+                return ExitCode::from(2);
+            }
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
+    };
+    redactor.add_url(&cli.database_url);
+
+    let json_logs = matches!(
+        &cli.command,
+        Commands::Worker(args) if matches!(args.log_format, worker::LogFormat::Json)
+    );
+    let log_redactor = redactor.clone();
+    let logs = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_target(false)
-        .init();
+        .with_writer(move || RedactingStderr(log_redactor.clone()));
+    if json_logs {
+        logs.json().flatten_event(true).init();
+    } else {
+        logs.init();
+    }
 
-    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let err = redactor.redact(&format!("{err:?}"));
+            if json_logs {
+                tracing::error!(error = %err, "failed");
+            } else {
+                eprintln!("Error: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    check_database_url(&cli.database_url).map_err(anyhow::Error::msg)?;
+    // The worker connects by itself: it has to wait for a database that is not there yet.
+    if let Commands::Worker(args) = cli.command {
+        return worker::run(&cli.database_url, cli.schema, args).await;
+    }
     let cfg = PgConfig::with_schema(cli.schema);
     let econ = PgEconomy::connect(&cli.database_url, cfg)
         .await
         .context("failed to connect to PostgreSQL")?;
 
     match cli.command {
+        Commands::Worker(_) => bail!("the worker was not started"),
         Commands::Migrate => {
             econ.migrate().await?;
             println!(
@@ -328,13 +493,27 @@ async fn main() -> Result<()> {
             if !report.is_ok() {
                 bail!(
                     "invariant verification failed with {} violation(s)",
-                    report.violations.len()
+                    report.violation_counts.values().sum::<u64>()
                 );
             }
         }
         Commands::Checkpoint => {
             let cps = econ.admin().write_balance_checkpoints().await?;
             println!("{}", serde_json::to_string_pretty(&cps)?);
+        }
+        Commands::RebaseLedgerTotals {
+            realm_id,
+            operator,
+            reason,
+            execute,
+        } => {
+            let ctx = AdminContext::new(OperatorId::new(operator)?, reason)?;
+            let realm = RealmId::new(realm_id)?;
+            let report = econ
+                .admin()
+                .rebase_ledger_totals(&ctx, &realm, execute)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::DebugTrade {
             realm_id,
@@ -448,15 +627,27 @@ async fn main() -> Result<()> {
             reason,
         } => {
             let ctx = AdminContext::new(OperatorId::new(operator)?, reason)?;
-            let rule = TemplateRule {
-                realm_id: RealmId::new(realm_id)?,
-                template_id: TemplateId::new(template_id)?,
+            let patch = TemplateRulePatch {
                 max_stack_size: max_stack,
-                binding_policy: BindingPolicy::from_str(&binding)?,
+                binding_policy: binding
+                    .as_deref()
+                    .map(BindingPolicy::from_str)
+                    .transpose()?,
                 retired,
                 frozen,
             };
-            econ.admin().set_template_rule(&ctx, &rule).await?;
+            if patch == TemplateRulePatch::default() {
+                bail!("give at least one of --max-stack, --binding, --retired, --frozen");
+            }
+            let realm = RealmId::new(realm_id)?;
+            let template = TemplateId::new(template_id)?;
+            let rule = econ
+                .admin()
+                .patch_template_rule(&ctx, &realm, &template, patch)
+                .await
+                .context(
+                    "rule not changed (a new rule needs --max-stack, --binding, --retired and --frozen)",
+                )?;
             println!("{}", serde_json::to_string_pretty(&rule)?);
         }
         Commands::Anonymize {
@@ -472,21 +663,41 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&identity)?);
         }
         Commands::Sweep { batch_size } => {
-            let expired_trades = econ.sweeper().sweep_expired_trades(batch_size).await?;
-            let expired_locks = econ.sweeper().sweep_expired_locks(batch_size).await?;
-            let expired_auctions = econ.sweeper().sweep_expired_auctions(batch_size).await?;
-            let settled_payouts = econ.sweeper().sweep_due_auction_payouts(batch_size).await?;
-            let maint = econ.sweeper().maintain_singleton().await?;
+            let done = econ.sweeper().sweep_all(batch_size).await;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "expired_trades": expired_trades,
-                    "expired_locks": expired_locks,
-                    "expired_auctions": expired_auctions,
-                    "settled_payouts": settled_payouts,
-                    "maintenance": maint,
+                    "expired_trades": done.trades.completed,
+                    "expired_locks": done.locks.completed,
+                    "expired_auctions": done.auctions.completed,
+                    "settled_payouts": done.payouts.completed,
+                    "maintenance": &done.maintenance,
+                    "failures": {
+                        "trades": &done.trades.failures,
+                        "locks": &done.locks.failures,
+                        "auctions": &done.auctions.failures,
+                        "payouts": &done.payouts.failures,
+                    },
                 }))?
             );
+            let stopped = [&done.trades, &done.auctions, &done.payouts, &done.locks]
+                .into_iter()
+                .filter_map(|step| step.error.as_ref())
+                .chain(done.maintenance_error.as_ref())
+                .next();
+            if let Some(err) = stopped {
+                anyhow::bail!("sweep stopped early: {err}");
+            }
+            if !done.is_ok() {
+                anyhow::bail!(
+                    "{} row(s) and {} maintenance step(s) failed",
+                    [&done.trades, &done.auctions, &done.payouts, &done.locks]
+                        .into_iter()
+                        .map(|step| step.failures.len())
+                        .sum::<usize>(),
+                    done.maintenance.step_errors.len()
+                );
+            }
         }
         Commands::Rollback {
             realm_id,
@@ -507,6 +718,12 @@ async fn main() -> Result<()> {
                 .admin()
                 .rollback_tx(&ctx, &realm, target, parsed_mode, &idem)
                 .await?;
+            if !report.tainted_items.is_empty() {
+                tracing::warn!(
+                    items = ?report.tainted_items,
+                    "some items could not be given back and were only marked as tainted"
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Chargeback {
@@ -556,8 +773,8 @@ async fn main() -> Result<()> {
                 }))?
             );
         }
-        Commands::RefreshBaselines => {
-            let risk = RiskEngine::new(econ, RiskConfig::default());
+        Commands::RefreshBaselines { config } => {
+            let risk = RiskEngine::new(econ, config.load()?.unwrap_or_default());
             let updated = risk.refresh_baselines().await?;
             println!(
                 "{}",
@@ -569,10 +786,29 @@ async fn main() -> Result<()> {
         Commands::PollRisk {
             consumer_id,
             batch_size,
+            config,
         } => {
-            let risk = RiskEngine::new(econ, RiskConfig::default());
-            let flags = risk.poll_outbox(&consumer_id, batch_size).await?;
-            println!("{}", serde_json::to_string_pretty(&flags)?);
+            let risk = RiskEngine::new(econ, config.load_or_default()?);
+            let poll = risk
+                .poll_outbox_fallible(&consumer_id, batch_size, |_, _| {
+                    Ok::<_, Infallible>(ContextTags::default())
+                })
+                .await?;
+            if let Some(err) = &poll.interrupted_by {
+                eprintln!("warning: the batch was interrupted, poll again: {err}");
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "flags": poll.flags,
+                    "evaluated": poll.evaluated,
+                    "interrupted_by": poll.interrupted_by,
+                }))?
+            );
+            let set_aside = risk.count_dead_letters(Some(&consumer_id)).await?;
+            if set_aside > 0 {
+                tracing::warn!(set_aside, "events await a retry, see `risk-dead-letters`");
+            }
         }
         Commands::RiskFlags {
             realm_id,
@@ -586,6 +822,22 @@ async fn main() -> Result<()> {
                 .map(RiskFlagStatus::from_str)
                 .transpose()?;
             let flags = risk.list_flags(&realm, st, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&flags)?);
+        }
+        Commands::RiskDeadLetters {
+            include_resolved,
+            limit,
+        } => {
+            let risk = RiskEngine::new(econ, RiskConfig::default());
+            let letters = risk.list_dead_letters(include_resolved, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&letters)?);
+        }
+        Commands::RetryRiskDeadLetter {
+            dead_letter_id,
+            config,
+        } => {
+            let risk = RiskEngine::new(econ, config.load_or_default()?);
+            let flags = risk.retry_dead_letter(dead_letter_id).await?;
             println!("{}", serde_json::to_string_pretty(&flags)?);
         }
         Commands::ResolveRiskFlag {
@@ -609,7 +861,15 @@ async fn main() -> Result<()> {
             no_gzip,
             drop_after_export,
             skip_already_detached,
+            operator,
+            reason,
         } => {
+            let ctx = match (operator, reason) {
+                (Some(operator), Some(reason)) => {
+                    Some(AdminContext::new(OperatorId::new(operator)?, reason)?)
+                }
+                _ => None,
+            };
             if let Some(dir) = output_dir {
                 let options = PartitionArchiveOptions {
                     retention_days,
@@ -619,25 +879,138 @@ async fn main() -> Result<()> {
                     include_already_detached: !skip_already_detached,
                 };
                 let report = econ.sweeper().archive_expired_partitions(&options).await?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                if drop_after_export {
-                    bail!(
-                        "--drop-after-export requires --output-dir so partitions are exported and verified before dropping"
+                let mut printed = serde_json::to_value(&report)?;
+                if let Some(ctx) = &ctx {
+                    printed["operator"] = serde_json::to_value(&ctx.operator_id)?;
+                    printed["reason"] = serde_json::to_value(&ctx.reason)?;
+                    tracing::info!(
+                        operator = %ctx.operator_id,
+                        reason = %ctx.reason,
+                        dropped = ?report.dropped,
+                        "partition archival finished"
                     );
                 }
-                let detached = econ
-                    .sweeper()
-                    .detach_expired_partitions(retention_days)
-                    .await?;
+                println!("{}", serde_json::to_string_pretty(&printed)?);
+                if !report.failures.is_empty() {
+                    bail!(
+                        "{} partition(s) could not be archived; run the command again",
+                        report.failures.len()
+                    );
+                }
+            } else {
+                let report = econ.sweeper().detach_partitions(retention_days).await?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "retention_days": retention_days,
-                        "detached_partitions": detached,
+                        "detached_partitions": report.detached,
+                        "failures": report.failures,
                     }))?
                 );
+                if !report.failures.is_empty() {
+                    bail!(
+                        "{} partition(s) could not be detached; run the command again",
+                        report.failures.len()
+                    );
+                }
             }
+        }
+        Commands::ExtendPayoutHold {
+            realm_id,
+            listing_id,
+            until,
+            operator,
+            reason,
+        } => {
+            let ctx = AdminContext::new(OperatorId::new(operator)?, reason)?;
+            let realm = RealmId::new(realm_id)?;
+            let lid = ListingId::from_str(&listing_id)?;
+            let (listing, changed) = econ
+                .admin()
+                .extend_auction_payout_hold_as_operator(&ctx, &realm, lid, parse_rfc3339(&until)?)
+                .await?;
+            if !changed {
+                tracing::warn!("an equal or longer hold is already in place; nothing changed");
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "changed": changed,
+                    "listing": listing,
+                }))?
+            );
+        }
+        Commands::SetPayoutHold {
+            realm_id,
+            listing_id,
+            until,
+            operator,
+            reason,
+        } => {
+            let ctx = AdminContext::new(OperatorId::new(operator)?, reason)?;
+            let realm = RealmId::new(realm_id)?;
+            let lid = ListingId::from_str(&listing_id)?;
+            let listing = econ
+                .admin()
+                .set_auction_payout_hold(&ctx, &realm, lid, parse_rfc3339(&until)?)
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "changed": true,
+                    "listing": listing,
+                }))?
+            );
+        }
+        Commands::OutboxConsumers => {
+            let risk = RiskEngine::new(econ.clone(), RiskConfig::default());
+            let mut listed = Vec::new();
+            for consumer in econ.outbox().consumers().await? {
+                let mut entry = serde_json::to_value(&consumer)?;
+                if let Some(id) = consumer.consumer_id.strip_prefix("risk:") {
+                    entry["risk_dead_letters"] = risk.count_dead_letters(Some(id)).await?.into();
+                }
+                listed.push(entry);
+            }
+            println!("{}", serde_json::to_string_pretty(&listed)?);
+        }
+        Commands::UnregisterOutboxConsumer {
+            consumer_id,
+            operator,
+            reason,
+        } => {
+            let ctx = AdminContext::new(OperatorId::new(operator)?, reason)?;
+            let consumer = econ
+                .outbox()
+                .consumers()
+                .await?
+                .into_iter()
+                .find(|c| c.consumer_id == consumer_id);
+            let Some(consumer) = consumer else {
+                bail!("no outbox consumer `{consumer_id}`");
+            };
+            if !econ.outbox().unregister(&consumer_id).await? {
+                bail!("outbox consumer `{consumer_id}` was already removed");
+            }
+            tracing::info!(
+                operator = %ctx.operator_id,
+                reason = %ctx.reason,
+                consumer_id,
+                pending_events = consumer.pending_events,
+                "outbox consumer unregistered"
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "unregistered": consumer,
+                    "operator": ctx.operator_id,
+                    "reason": ctx.reason,
+                }))?
+            );
+        }
+        Commands::SweepFailures { limit } => {
+            let failures = econ.sweeper().failures(limit).await?;
+            println!("{}", serde_json::to_string_pretty(&failures)?);
         }
     }
 

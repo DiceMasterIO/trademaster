@@ -1,17 +1,21 @@
 //! Pure Sans-I/O escrow-backed auction house state machine, soft-close anti-sniping,
 //! listing deposits, marketplace tax math, and CQRS search projection types.
 
+use crate::clock::saturating_deadline;
 use crate::error::{EconomyError, Result};
 use crate::ids::{
     AccountId, CharacterId, ContainerId, CurrencyId, InstanceId, ListingId, RealmId, TemplateId,
+    reject_nul,
 };
 use crate::trade::EscrowCurrencyLeg;
 use crate::types::{
-    CurrencyPosting, ItemInstance, SpendPriority, checked_add_i64, checked_sub_i64,
+    CurrencyPosting, ItemInstance, MIN_LATE_PROCEEDS_SECS, SettlementTimes, SpendPriority,
+    checked_add_i64, checked_sub_i64, validate_metadata,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -20,6 +24,18 @@ pub const DEFAULT_MAX_ACTIVE_LISTINGS_PER_ACCOUNT: i64 = 20;
 
 /// Maximum marketplace tax basis points (`10_000` = 100%).
 pub const MAX_TAX_BPS: i32 = 10_000;
+
+/// Maximum anti-sniping soft-close window in seconds (24 hours).
+pub const MAX_EXTEND_ON_LATE_BID_SECS: i64 = 86_400;
+
+/// Default maximum lifetime of a new auction listing, in seconds (30 days).
+pub const DEFAULT_MAX_AUCTION_DURATION_SECS: i64 = 30 * 86_400;
+
+/// Default number of rows returned by an auction search.
+pub const DEFAULT_AUCTION_SEARCH_LIMIT: usize = 50;
+
+/// Maximum number of rows returned by an auction search.
+pub const MAX_AUCTION_SEARCH_LIMIT: usize = 200;
 
 /// Lifecycle state of an escrow-backed auction listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +133,7 @@ impl FromStr for PayoutStatus {
 
 /// Request payload for posting a new escrow-backed auction listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostAuctionRequest {
     /// Realm isolation scope.
     pub realm_id: RealmId,
@@ -149,8 +166,18 @@ pub struct PostAuctionRequest {
 }
 
 impl PostAuctionRequest {
-    /// Validates static numeric and timestamp preconditions at authoritative time `now`.
+    /// Validates static numeric and timestamp preconditions at authoritative time `now` with the
+    /// default duration limit, returning the normalized valuation bucket.
     pub fn validate(&self, now: DateTime<Utc>) -> Result<String> {
+        self.validate_with_max_duration(now, Duration::seconds(DEFAULT_MAX_AUCTION_DURATION_SECS))
+    }
+
+    /// [`Self::validate`] with a configured maximum listing duration.
+    pub fn validate_with_max_duration(
+        &self,
+        now: DateTime<Utc>,
+        max_duration: Duration,
+    ) -> Result<String> {
         if self.starting_bid <= 0 {
             return Err(EconomyError::InvalidInput {
                 field: "starting_bid".to_string(),
@@ -189,10 +216,25 @@ impl PostAuctionRequest {
                 reason: "extend_on_late_bid_secs must be >= 0".to_string(),
             });
         }
+        if self.extend_on_late_bid_secs > MAX_EXTEND_ON_LATE_BID_SECS {
+            return Err(EconomyError::InvalidInput {
+                field: "extend_on_late_bid_secs".to_string(),
+                reason: format!("extend_on_late_bid_secs must be <= {MAX_EXTEND_ON_LATE_BID_SECS}"),
+            });
+        }
         if self.expires_at <= now {
             return Err(EconomyError::InvalidInput {
                 field: "expires_at".to_string(),
                 reason: "expires_at must be strictly in the future".to_string(),
+            });
+        }
+        if self.expires_at.signed_duration_since(now) > max_duration {
+            return Err(EconomyError::InvalidInput {
+                field: "expires_at".to_string(),
+                reason: format!(
+                    "auction duration exceeds the maximum of {} seconds",
+                    max_duration.num_seconds()
+                ),
             });
         }
         let bucket = self
@@ -208,6 +250,7 @@ impl PostAuctionRequest {
                 reason: "valuation_bucket exceeds maximum length of 128".to_string(),
             });
         }
+        reject_nul("valuation_bucket", &bucket)?;
         Ok(bucket)
     }
 }
@@ -277,6 +320,11 @@ pub struct AuctionListing {
     pub expires_at: DateTime<Utc>,
     /// Resolution timestamp once sold, cancelled, or expired.
     pub closed_at: Option<DateTime<Utc>>,
+    /// Set when auctions were paused after the deadline but before the listing was settled:
+    /// `expires_at` moved by those pauses. Only decides how long expiring money that had to wait
+    /// for a late settlement still lives.
+    #[serde(default)]
+    pub escrow_due_at: Option<DateTime<Utc>>,
 }
 
 impl AuctionListing {
@@ -307,6 +355,101 @@ impl AuctionListing {
         }
     }
 
+    /// Returns the price of an instant buyout.
+    ///
+    /// Fails with `InvalidInput` when the listing has none, and with `BidTooLow` once a standing
+    /// bid has reached it, since a buyout would then pay the seller less than the auction.
+    pub fn buyout_price_against_standing_bid(&self) -> Result<i64> {
+        let price = self
+            .buyout_price
+            .ok_or_else(|| EconomyError::InvalidInput {
+                field: "buyout_price".to_string(),
+                reason: "listing does not allow instant buyout".to_string(),
+            })?;
+        match self.highest_bid {
+            Some(bid) if bid >= price => Err(EconomyError::BidTooLow {
+                listing_id: self.listing_id,
+                min_required: bid.saturating_add(self.min_increment),
+                offered: price,
+            }),
+            _ => Ok(price),
+        }
+    }
+
+    /// Returns `true` if `buyer` could have bought this listing at `now` instead of `sold`: a live
+    /// listing of the same kind of item and currency, with a buyout price no bid has reached,
+    /// from somebody other than `buyer` and the seller of `sold`.
+    ///
+    /// Anything else says nothing about the price of a sale, and would let strangers get
+    /// another seller's payout held by posting offers nobody can accept.
+    pub fn is_alternative_to(&self, sold: &Self, buyer: &AccountId, now: DateTime<Utc>) -> bool {
+        self.realm_id == sold.realm_id
+            && self.template_id == sold.template_id
+            && self.valuation_bucket == sold.valuation_bucket
+            && self.currency_id == sold.currency_id
+            && self.seller_account_id != sold.seller_account_id
+            && &self.seller_account_id != buyer
+            && self.ensure_active_and_live(now, "buyout_auction").is_ok()
+            && self.buyout_price_against_standing_bid().is_ok()
+    }
+
+    /// Times that decide the expiry of the proceeds when they are credited at `now`.
+    pub fn settlement_times(&self, now: DateTime<Utc>) -> SettlementTimes {
+        SettlementTimes {
+            deadline: self.escrow_due_at.unwrap_or(self.expires_at),
+            settled_at: self.closed_at.unwrap_or(now),
+            credited_at: now,
+        }
+    }
+
+    /// Ensures the seller payout can still be held or have its hold changed.
+    ///
+    /// An active listing accepts a hold for its future sale. Once proceeds were paid out, or the
+    /// listing closed without a sale, a hold cannot take effect and is an error.
+    pub fn ensure_payout_holdable(&self, action: &str) -> Result<()> {
+        match (self.status, self.payout_status) {
+            (AuctionStatus::Active, _) | (AuctionStatus::Sold, PayoutStatus::Held) => Ok(()),
+            _ => Err(EconomyError::InvalidAuctionState {
+                listing_id: self.listing_id,
+                state: self.status,
+                action: action.to_string(),
+            }),
+        }
+    }
+
+    /// Moves the deadline by the length of a realm-wide auction pause, returning `true` if it
+    /// changed. Listings that had already ended when the pause began stay ended.
+    ///
+    /// Expiring currency in the bid and the deposit lives longer by the same time in either
+    /// case, see [`EscrowCurrencyLeg::stop_clock`]: during the pause its owners could neither be
+    /// outbid nor paid. The caller must make sure the buckets the legs name afterwards exist.
+    pub fn extend_for_pause(
+        &mut self,
+        paused_at: DateTime<Utc>,
+        resumed_at: DateTime<Utc>,
+    ) -> bool {
+        let paused_for = resumed_at.signed_duration_since(paused_at);
+        if self.status != AuctionStatus::Active || paused_for <= Duration::zero() {
+            return false;
+        }
+        let mut waits = false;
+        for leg in (self.bid_escrow_legs.iter_mut()).chain(&mut self.deposit_escrow_legs) {
+            waits |= leg.expires_at.is_some();
+            leg.stop_clock(paused_for);
+        }
+        let ended = self.expires_at <= paused_at;
+        if !ended {
+            self.expires_at = saturating_deadline(self.expires_at, paused_for);
+        } else if waits {
+            let due_at = self.escrow_due_at.unwrap_or(self.expires_at);
+            self.escrow_due_at = Some(saturating_deadline(due_at, paused_for));
+        } else {
+            return false;
+        }
+        self.version += 1;
+        !ended
+    }
+
     /// Computes `(seller_net_payout, tax_burned)` for `sale_price` using checked integer math
     /// so `seller_net_payout + tax_burned == sale_price` strictly holds.
     pub fn compute_sale_split(&self, sale_price: i64) -> Result<(i64, i64)> {
@@ -324,21 +467,196 @@ impl AuctionListing {
         Ok((net, tax))
     }
 
+    /// Returns the deadline this listing has after a bid at `now`: `now` plus the soft-close
+    /// window when that is later than `expires_at`, otherwise `expires_at` unchanged.
+    ///
+    /// See [`Self::bid_money_must_outlive`] for what may fund the bid. Windows stored above
+    /// [`MAX_EXTEND_ON_LATE_BID_SECS`] are treated as that maximum.
+    pub fn deadline_after_bid(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let window = self
+            .extend_on_late_bid_secs
+            .clamp(0, MAX_EXTEND_ON_LATE_BID_SECS);
+        if window == 0 {
+            return self.expires_at;
+        }
+        saturating_deadline(now, Duration::seconds(window)).max(self.expires_at)
+    }
+
+    /// The time money of a bid at `now` must outlive: it has to last at least
+    /// [`MIN_LATE_PROCEEDS_SECS`] beyond [`Self::deadline_after_bid`].
+    ///
+    /// Otherwise a sale swept a little late could pay out money with more time left than it had,
+    /// and expiring currency could be kept alive by selling it back and forth.
+    pub fn bid_money_must_outlive(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        // Exactly the minimum is enough.
+        let margin = Duration::seconds(MIN_LATE_PROCEEDS_SECS) - Duration::microseconds(1);
+        saturating_deadline(self.deadline_after_bid(now), margin)
+    }
+
     /// Applies anti-sniping soft-close extension if a bid lands within `extend_on_late_bid_secs`
     /// of `expires_at`. Returns `true` if `expires_at` was extended.
     pub fn maybe_extend_soft_close(&mut self, now: DateTime<Utc>) -> bool {
-        if self.extend_on_late_bid_secs <= 0 {
-            return false;
+        let deadline = self.deadline_after_bid(now);
+        let extended = deadline > self.expires_at;
+        self.expires_at = deadline;
+        extended
+    }
+}
+
+/// Price of one unit when `total` buys `quantity`, rounded down and at least 1.
+pub fn unit_price(total: i64, quantity: i64) -> i64 {
+    (total / quantity.max(1)).max(1)
+}
+
+/// Offers the buyer could have taken instead at the moment of a sale; see
+/// [`AuctionListing::is_alternative_to`]. Every seller counts once, at their lowest price, so one
+/// account cannot fill the book.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderBookSnapshot {
+    /// Sellers asking a [`unit_price`] strictly below the sale's.
+    pub cheaper_listings: i64,
+    /// Lowest [`unit_price`] among all alternatives.
+    pub lowest_unit_price: Option<i64>,
+}
+
+impl OrderBookSnapshot {
+    /// Summarizes `(seller, unit price)` of every alternative against the unit price of a sale.
+    pub fn new<S: Ord>(
+        sale_unit_price: i64,
+        alternatives: impl IntoIterator<Item = (S, i64)>,
+    ) -> Self {
+        let mut cheaper = BTreeSet::new();
+        let mut lowest_unit_price: Option<i64> = None;
+        for (seller, price) in alternatives {
+            lowest_unit_price = Some(lowest_unit_price.map_or(price, |p| p.min(price)));
+            if price < sale_unit_price {
+                cheaper.insert(seller);
+            }
         }
-        let window = Duration::seconds(self.extend_on_late_bid_secs);
-        let new_deadline = now + window;
-        if new_deadline > self.expires_at {
-            self.expires_at = new_deadline;
-            true
-        } else {
-            false
+        Self {
+            cheaper_listings: i64::try_from(cheaper.len()).unwrap_or(i64::MAX),
+            lowest_unit_price,
         }
     }
+}
+
+/// Order-book-skip rule evaluated while a sale settles, so suspicious proceeds are escrowed
+/// before the seller can move them.
+///
+/// Buying far above several cheaper identical listings is the usual way to pay for an off-game
+/// deal through the auction house.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PayoutScreening {
+    /// Turns the rule on.
+    pub enabled: bool,
+    /// Minimum number of strictly cheaper competing listings.
+    pub min_cheaper_listings: i64,
+    /// Minimum ratio of the sale's unit price to the lowest competing one, in basis points
+    /// (`50_000` = 5x).
+    pub min_price_ratio_bps: i64,
+    /// How long the payout is held when the rule hits, in seconds.
+    pub hold_secs: i64,
+}
+
+impl Default for PayoutScreening {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_cheaper_listings: 3,
+            min_price_ratio_bps: 50_000,
+            hold_secs: 86_400,
+        }
+    }
+}
+
+impl PayoutScreening {
+    /// Returns `true` if the sale skipped the order book and its payout must be held.
+    ///
+    /// `appraised_value` is the studio's own unit valuation, if known; a sale below the ratio
+    /// relative to it is considered justified.
+    pub fn is_order_book_skip(
+        &self,
+        sale_unit_price: i64,
+        book: &OrderBookSnapshot,
+        appraised_value: Option<i64>,
+    ) -> bool {
+        let reaches_ratio = |reference: i64| {
+            i128::from(sale_unit_price) * 10_000
+                >= i128::from(reference.max(1)) * i128::from(self.min_price_ratio_bps)
+        };
+        self.enabled
+            && book.cheaper_listings >= self.min_cheaper_listings
+            && book.lowest_unit_price.is_some_and(reaches_ratio)
+            && appraised_value.filter(|v| *v > 0).is_none_or(reaches_ratio)
+    }
+}
+
+/// Combines every reason to hold a payout into one release time: the latest of a hold already
+/// set on the listing, the configured review window for all payouts, and the screening hold.
+///
+/// Returns `None` when the payout may be credited immediately.
+pub fn payout_hold_deadline(
+    now: DateTime<Utc>,
+    existing_hold: Option<DateTime<Utc>>,
+    review_window: Duration,
+    screening_hold: Option<Duration>,
+) -> Option<DateTime<Utc>> {
+    [
+        existing_hold,
+        Some(saturating_deadline(now, review_window)),
+        screening_hold.map(|hold| saturating_deadline(now, hold)),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .filter(|until| *until > now)
+}
+
+/// Why the seller proceeds of a sale are held instead of paid out at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayoutHoldReason {
+    /// An operator or risk rule had already placed a hold on the listing.
+    ListingHold,
+    /// The engine is configured to hold every payout for a review window.
+    ReviewWindow,
+    /// The sale skipped cheaper competing listings (see [`PayoutScreening`]).
+    OrderBookSkip,
+}
+
+/// Decides whether the proceeds of a sale at `now` are held, for how long, and why.
+///
+/// Returns the release time from [`payout_hold_deadline`] with every reason in force, or `None`
+/// when the payout may be credited immediately.
+pub fn assess_payout_hold(
+    now: DateTime<Utc>,
+    existing_hold: Option<DateTime<Utc>>,
+    review_window: Duration,
+    screening: &PayoutScreening,
+    order_book_skip: bool,
+) -> Option<(DateTime<Utc>, Vec<PayoutHoldReason>)> {
+    let screening_hold = order_book_skip
+        .then(|| Duration::try_seconds(screening.hold_secs).unwrap_or(Duration::MAX));
+    let until = payout_hold_deadline(now, existing_hold, review_window, screening_hold)?;
+    let reasons = [
+        (
+            existing_hold.is_some_and(|t| t > now),
+            PayoutHoldReason::ListingHold,
+        ),
+        (
+            review_window > Duration::zero(),
+            PayoutHoldReason::ReviewWindow,
+        ),
+        (
+            screening_hold.is_some_and(|hold| hold > Duration::zero()),
+            PayoutHoldReason::OrderBookSkip,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(applies, reason)| applies.then_some(reason))
+    .collect();
+    Some((until, reasons))
 }
 
 /// Result returned when placing a bid on an active auction listing.
@@ -365,12 +683,34 @@ pub struct AuctionSettlementResult {
     pub tax_burned: i64,
     /// Refundable listing deposit returned to the seller.
     pub deposit_refunded: i64,
-    /// True if seller proceeds were placed into delayed payout hold escrow.
+    /// True if seller proceeds were placed into delayed payout hold escrow. They are released
+    /// at `listing.payout_hold_until`.
     pub payout_held: bool,
+    /// Every reason for holding the proceeds; empty when they were paid out.
+    #[serde(default)]
+    pub payout_hold_reasons: Vec<PayoutHoldReason>,
+}
+
+/// Position after the last row of a search page, in `(current_price, expires_at, listing_id)`
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionSearchCursor {
+    /// `current_price` of the last row.
+    pub current_price: i64,
+    /// `expires_at` of the last row.
+    pub expires_at: DateTime<Utc>,
+    /// `listing_id` of the last row.
+    pub listing_id: ListingId,
+}
+
+const fn default_search_limit() -> usize {
+    DEFAULT_AUCTION_SEARCH_LIMIT
 }
 
 /// CQRS read-path search filter querying `ledger.auction_search_projection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuctionSearchFilter {
     /// Realm isolation scope.
     pub realm_id: RealmId,
@@ -384,8 +724,45 @@ pub struct AuctionSearchFilter {
     pub max_buyout_price: Option<i64>,
     /// Optional JSONB containment filter (`metadata @> filter`).
     pub metadata_contains: Option<Value>,
-    /// Maximum rows returned (clamped `1..=200`).
+    /// Maximum rows returned (default 50, clamped to `1..=200`).
+    #[serde(default = "default_search_limit")]
     pub limit: usize,
+    /// Returns only rows after this position; pass [`AuctionSearchRow::cursor`] of the last row
+    /// of the previous page.
+    #[serde(default)]
+    pub after: Option<AuctionSearchCursor>,
+}
+
+impl AuctionSearchFilter {
+    /// Creates a filter matching every active listing of `realm_id`, with the default limit.
+    pub fn new(realm_id: RealmId) -> Self {
+        Self {
+            realm_id,
+            template_id: None,
+            valuation_bucket: None,
+            currency_id: None,
+            max_buyout_price: None,
+            metadata_contains: None,
+            limit: DEFAULT_AUCTION_SEARCH_LIMIT,
+            after: None,
+        }
+    }
+
+    /// Rejects text and JSON that can never be stored, and so never match.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(bucket) = &self.valuation_bucket {
+            reject_nul("valuation_bucket", bucket)?;
+        }
+        if let Some(metadata) = &self.metadata_contains {
+            validate_metadata("metadata_contains", metadata)?;
+        }
+        Ok(())
+    }
+
+    /// Row limit after clamping to `1..=200`.
+    pub fn effective_limit(&self) -> usize {
+        self.limit.clamp(1, MAX_AUCTION_SEARCH_LIMIT)
+    }
 }
 
 /// Read-optimized auction search row from the CQRS projection (`ledger.auction_search_projection`).
@@ -411,4 +788,15 @@ pub struct AuctionSearchRow {
     pub expires_at: DateTime<Utc>,
     /// Item metadata for client rendering and filtering.
     pub metadata: Value,
+}
+
+impl AuctionSearchRow {
+    /// Position of this row, for [`AuctionSearchFilter::after`].
+    pub fn cursor(&self) -> AuctionSearchCursor {
+        AuctionSearchCursor {
+            current_price: self.current_price,
+            expires_at: self.expires_at,
+            listing_id: self.listing_id,
+        }
+    }
 }

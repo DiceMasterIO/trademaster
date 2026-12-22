@@ -58,7 +58,7 @@ fn bench_currency_transfer(c: &mut Criterion) {
     c.bench_function("domain_currency_transfer", |b| {
         b.iter(|| {
             seq += 1;
-            let (from, to) = if seq % 2 == 0 {
+            let (from, to) = if seq.is_multiple_of(2) {
                 (&alice, &bob)
             } else {
                 (&bob, &alice)

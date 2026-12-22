@@ -25,6 +25,9 @@ tracing.workspace = true
 trademaster-domain.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
+
 [[bench]]
 name = "hotspot"
 harness = false

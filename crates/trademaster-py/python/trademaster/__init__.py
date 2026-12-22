@@ -5,7 +5,9 @@ from ._trademaster import (
     AlreadyClawedBackError,
     BidTooLowError,
     CapExceededError,
+    BusyError,
     CircuitBreakerActiveError,
+    EconomyOverflowError,
     IdempotencyConflictError,
     InsufficientFundsError,
     InsufficientQuantityError,
@@ -19,7 +21,7 @@ from ._trademaster import (
     LockOwnerMismatchError,
     MemoryEngine,
     NotFoundError,
-    OverflowError,
+    OutboxView,
     PgEconomy,
     PreparedTokenExpiredError,
     RiskEngine,
@@ -32,13 +34,45 @@ from ._trademaster import (
     UnauthorizedOwnerError,
     __version__,
 )
+from ._errors import ArgumentTypeError, ArgumentValueError, make_strict, strict_constructor
+from ._views import (
+    AdminView,
+    DebugView,
+    MemorySweeperView,
+    PgAdminView,
+    PgSweeperView,
+    PlayerView,
+    SweeperView,
+)
+
+for _cls in (MemoryEngine, PgEconomy, RiskEngine, OutboxView):
+    make_strict(_cls)
+del _cls
+MemoryEngine = strict_constructor(MemoryEngine)
+RiskEngine = strict_constructor(RiskEngine)
+
+EconomyError = TrademasterError
+# Kept for existing callers, but left out of ``__all__``: a star import must not
+# replace the builtin of the same name.
+OverflowError = EconomyOverflowError
 
 __all__ = [
     "__version__",
     "MemoryEngine",
     "PgEconomy",
     "RiskEngine",
+    "PlayerView",
+    "AdminView",
+    "PgAdminView",
+    "SweeperView",
+    "PgSweeperView",
+    "MemorySweeperView",
+    "OutboxView",
+    "ArgumentTypeError",
+    "ArgumentValueError",
+    "DebugView",
     "TrademasterError",
+    "EconomyError",
     "InvalidInputError",
     "InsufficientFundsError",
     "IdempotencyConflictError",
@@ -57,10 +91,11 @@ __all__ = [
     "TemplateRetiredError",
     "InsufficientQuantityError",
     "StackMergeMismatchError",
-    "OverflowError",
+    "EconomyOverflowError",
     "PreparedTokenExpiredError",
     "InvalidAuctionStateError",
     "BidTooLowError",
+    "BusyError",
     "RollbackBlockedError",
     "AlreadyClawedBackError",
     "InternalEconomyError",

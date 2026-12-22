@@ -2,7 +2,7 @@
 
 use crate::error::{EconomyError, Result};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,15 +111,32 @@ macro_rules! define_uuid_id {
     };
 }
 
+/// Rejects text containing NUL, which PostgreSQL `TEXT` and `JSONB` cannot store.
+pub fn reject_nul(field: &str, text: &str) -> Result<()> {
+    if text.contains('\0') {
+        return Err(EconomyError::InvalidInput {
+            field: field.to_string(),
+            reason: "must not contain NUL characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
 macro_rules! define_string_id {
     ($(#[$meta:meta])* $name:ident, $max_len:expr) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+                Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+            }
+        }
+
         impl $name {
-            /// Validates and constructs a non-empty bounded identifier.
+            /// Validates and constructs a non-empty bounded identifier without NUL characters.
             pub fn new(raw: impl Into<String>) -> Result<Self> {
                 let value = raw.into();
                 let trimmed = value.trim();
@@ -135,6 +152,7 @@ macro_rules! define_string_id {
                         reason: format!("exceeds maximum length of {}", $max_len),
                     });
                 }
+                reject_nul(stringify!($name), trimmed)?;
                 Ok(Self(trimmed.to_string()))
             }
 

@@ -1,0 +1,45 @@
+# Checked in CI with `cargo deny check advisories licenses bans sources`.
+# cargo-deny walks the resolved feature graph, so lockfile-only optional sqlx
+# backends (sqlite, mysql and their `libsqlite3-sys` / `rsa`) are not seen.
+# Enabling one of them brings its advisories back into scope.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # chrono is part of the public API (DateTime<Utc> in domain types and
+    # binding signatures), so replacing it is a breaking change. The advisory is
+    # an unmaintained notice, not a vulnerability. Revisit at the next major.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice for chrono, a public API type; replacement needs a major release" },
+]
+
+[licenses]
+# Permissive only. A new license needs a deliberate addition here.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # pyo3 build-time dependency; the LLVM exception only relaxes Apache-2.0.
+    { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Path dependencies between workspace crates carry a version; this only covers
+# unpublished crates.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

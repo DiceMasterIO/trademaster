@@ -40,7 +40,7 @@ fn unique_schema(prefix: &str) -> String {
 }
 
 async fn drop_schema(econ: &PgEconomy, schema: &str) {
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
 }
@@ -150,13 +150,13 @@ async fn pg_concurrent_crafting_race_and_sidecar_hook_rollback() {
         .unwrap();
 
     // Studio sidecar table checked inside craft_with_hook!
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "CREATE TABLE {schema}.recipe_unlocks (account_id TEXT NOT NULL, recipe_id TEXT NOT NULL, unlocked BOOLEAN NOT NULL, PRIMARY KEY (account_id, recipe_id))"
     ))
     .execute(econ.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "INSERT INTO {schema}.recipe_unlocks (account_id, recipe_id, unlocked) VALUES ('smith', 'legendary_helm', FALSE)"
     ))
     .execute(econ.pool())
@@ -196,7 +196,7 @@ async fn pg_concurrent_crafting_race_and_sidecar_hook_rollback() {
     let hook_err = econ
         .player()
         .craft_with_hook(&blocked_req, &k("hook_fail"), async move |conn, req, _| {
-            let unlocked: Option<bool> = sqlx::query_scalar(&format!(
+            let unlocked: Option<bool> = trademaster_pg::stmt::query_scalar(&format!(
                 "SELECT unlocked FROM {s_clone}.recipe_unlocks WHERE account_id = $1 AND recipe_id = $2"
             ))
             .bind(req.account_id.as_str())
@@ -478,6 +478,7 @@ async fn pg_auction_20_bidder_war_buyout_races_soft_close_and_invariants() {
             max_buyout_price: Some(9_000),
             metadata_contains: Some(json!({"tier": "S"})),
             limit: 20,
+            after: None,
         })
         .await
         .unwrap();
@@ -519,7 +520,11 @@ async fn pg_auction_20_bidder_war_buyout_races_soft_close_and_invariants() {
         r_buy.unwrap().is_err(),
         "expired listing cannot be bought out"
     );
-    assert_eq!(r_sweep.unwrap().unwrap(), 1);
+    // The sweeper skips a row the losing buyout holds at that moment; the next run settles it.
+    // Settling must happen exactly once either way.
+    let raced = r_sweep.unwrap().unwrap();
+    let retried = econ.sweeper().sweep_expired_auctions(10).await.unwrap();
+    assert_eq!(raced + retried, 1);
 
     // Seller got net payout (95% of win_bid) + 100 deposit refund!
     let expected_tax = (win_bid * 500) / 10_000;
@@ -763,7 +768,7 @@ async fn pg_liveops_rollbacks_chargebacks_forward_upgrade_and_partition_archival
         .anonymize_subject(&admin(), &realm, &bob)
         .await
         .unwrap();
-    let leaked_iap: i64 = sqlx::query_scalar(&format!(
+    let leaked_iap: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COUNT(*) FROM {schema}.iap_currency_grants WHERE account_id = 'bob'"
     ))
     .fetch_one(econ.pool())
@@ -789,7 +794,7 @@ async fn pg_liveops_rollbacks_chargebacks_forward_upgrade_and_partition_archival
 
     // Pre-create live attached partitions around `now` and prove archival refuses to touch attached partitions!
     econ.sweeper().maintain_singleton().await.unwrap();
-    let attached_part: String = sqlx::query_scalar(&format!(
+    let attached_part: String = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT c.relname FROM pg_inherits i \
          JOIN pg_class c ON c.oid = i.inhrelid \
          JOIN pg_class p ON p.oid = i.inhparent \

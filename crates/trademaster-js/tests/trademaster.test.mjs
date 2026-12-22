@@ -221,7 +221,7 @@ test('PgEconomy + RiskEngine live PostgreSQL 18 async Promises end-to-end', asyn
   const risk = new tm.RiskEngine(econ);
   const updated = await risk.refreshBaselines();
   assert.ok(updated >= 1);
-  const flags = await risk.pollOutbox('js_consumer', 200, { same_guild: false, min_account_age_days: 30 });
+  const flags = await risk.pollOutbox('js_consumer', 200, []);
   assert.ok(Array.isArray(flags));
 
   await econ.resetMarketBaseline('gm', 'patch', realm, ['phoenix_feather'], 24);

@@ -1,10 +1,13 @@
-//! Pure anti-RMT ruleset, 10% trimmed-median baseline math, wash-cycle graph detector,
-//! context modifiers, and action threshold classification.
+//! Pure anti-RMT ruleset, 10% trimmed-median baseline math, context modifiers, and action
+//! threshold classification. Rules over the graph of transfers are in [`crate::graph`].
+//!
+//! Amounts in different currencies have no common unit here, so no rule ever adds them up:
+//! every value rule looks at one currency at a time.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use trademaster_domain::{CurrencyId, EconomyError, FlagId, RealmId, Result, TemplateId};
@@ -53,7 +56,7 @@ impl FromStr for ConfidenceLevel {
 }
 
 /// Severity bucket mapped from cumulative risk score.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskSeverity {
     /// Score `25..=34`.
@@ -201,10 +204,18 @@ pub struct MarketPriceBaseline {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Sales older than this never price anything.
+pub(crate) const BASELINE_WINDOW: Duration = Duration::days(7);
+
 impl MarketPriceBaseline {
     /// Selects active Fair Market Value (FMV) and confidence according to rolling baseline thresholds.
+    ///
+    /// Unpriced during a discovery window, and once the baseline has not been recomputed for so
+    /// long that every sale behind it has left the rolling window.
     pub fn active_fmv(&self, now: DateTime<Utc>) -> (Option<i64>, ConfidenceLevel) {
-        if self.discovery_until.is_some_and(|d| d > now) {
+        if self.discovery_until.is_some_and(|d| d > now)
+            || now.signed_duration_since(self.updated_at) > BASELINE_WINDOW
+        {
             return (None, ConfidenceLevel::Unpriced);
         }
         if self.short_sample_size >= 15
@@ -252,10 +263,18 @@ pub struct RiskFlag {
     pub evidence_json: Value,
     /// Triage workflow status.
     pub status: RiskFlagStatus,
-    /// Mitigation action automatically applied.
+    /// What was actually done when the flag was raised, as a comma-separated list:
+    /// `none`, `webhook_alert`, `payout_held`, `payout_already_settled`, `sale_not_found`,
+    /// `account_quarantined`, `account_already_quarantined`, `account_erased`,
+    /// `account_unknown`.
     pub action_taken: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// Number of events collected on this flag. Further events of the same kind between the
+    /// same players in the same currency are added to an unresolved flag for 24 hours.
+    pub event_count: i32,
+    /// When the newest of them happened.
+    pub last_event_at: Option<DateTime<Utc>>,
     /// Optional GM resolution timestamp.
     pub resolved_at: Option<DateTime<Utc>>,
     /// Optional GM operator ID who resolved this flag.
@@ -273,9 +292,28 @@ pub struct ContextTags {
     pub min_account_age_days: Option<i64>,
 }
 
+/// Value thresholds that replace the general ones of [`RiskConfig`] for one currency.
+///
+/// One gem may be worth thousands of coppers, so a single number cannot suit both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CurrencyThresholds {
+    /// Replaces [`RiskConfig::p2p_pure_currency_threshold`].
+    pub p2p_pure_currency_threshold: Option<i64>,
+    /// Replaces [`RiskConfig::p2p_value_asymmetry_threshold`].
+    pub p2p_value_asymmetry_threshold: Option<i64>,
+    /// Replaces [`RiskConfig::pair_structuring_threshold`].
+    pub pair_structuring_threshold: Option<i64>,
+    /// Replaces [`RiskConfig::wash_cycle_min_value`].
+    pub wash_cycle_min_value: Option<i64>,
+}
+
 /// Configurable thresholds for all 7 anti-RMT starter rules and automated mitigations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+///
+/// Every value threshold is in minor units of one currency and applies to each currency on
+/// its own; use [`Self::currency_overrides`] where currencies differ in worth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RiskConfig {
     /// Minimum cheaper identical active listings required to trigger `AH_ORDERBOOK_SKIP`.
     pub orderbook_skip_min_cheaper: i32,
@@ -295,13 +333,38 @@ pub struct RiskConfig {
     pub pair_structuring_threshold: i64,
     /// Minimum transactions in 24h for `PAIR_STRUCTURING` (default: 3).
     pub pair_structuring_min_txs: i32,
-    /// Minimum unique outbound counterparties in 24h for `MULE_FAN_OUT` (default: 8).
+    /// Minimum unique subjects given money without return in 24h for `MULE_FAN_OUT` (default: 8).
     pub mule_fan_out_min_counterparties: usize,
-    /// Maximum inbound/outbound ratio still classified as one-sided mule fan-out (default: 0.15).
+    /// Largest share of the money given away that the giver may have been given itself to still
+    /// count as mule fan-out (default: 0.15).
     pub mule_fan_out_max_inbound_ratio: f64,
+    /// Smallest payment considered part of a money loop (`WASH_CYCLE`, default: 10,000).
+    pub wash_cycle_min_value: i64,
+    /// Most payments a money loop may consist of, `2..=6` (default: 5).
+    pub wash_cycle_max_hops: usize,
+    /// Smallest payment of a loop divided by its largest; below this the money did not go
+    /// around (default: 0.7, which survives several hops of auction tax).
+    pub wash_cycle_min_value_retained: f64,
+    /// Something given in return is a token, and does not make a payment an exchange, when it
+    /// weighs less than this share of the payment (default: 0.1). An amount's weight is the
+    /// amount divided by the threshold of its currency, which makes currencies comparable;
+    /// give currencies of different worth their own thresholds in `currency_overrides`.
+    pub negligible_consideration_ratio: f64,
+    /// Days a dead letter is kept after a retry resolved it (default: 30). Unresolved ones are
+    /// kept until they are resolved.
+    pub dead_letter_retention_days: i64,
+    /// Days a flag is kept after it was dismissed or confirmed (default: 730). Unresolved
+    /// flags are kept.
+    pub resolved_flag_retention_days: i64,
+    /// Value thresholds of individual currencies.
+    pub currency_overrides: BTreeMap<CurrencyId, CurrencyThresholds>,
     /// Delayed payout hold duration in hours applied to High/Critical auction sales (default: 24h).
     pub delayed_payout_hold_hours: i64,
-    /// When `true`, Critical (`>= 75`) flags automatically quarantine involved accounts.
+    /// When `true`, Critical (`>= 75`) flags automatically quarantine the accounts that acted:
+    /// the buyer of an auction sale, the giver of a gift or unfair trade, the sender of a
+    /// transfer chain, and the members of a loop that passed the money on without getting anything
+    /// for it. Accounts that merely received, sold or bought something are named on the flag but
+    /// left alone, or others could get a player frozen by paying them.
     pub auto_quarantine_on_critical: bool,
 }
 
@@ -319,8 +382,187 @@ impl Default for RiskConfig {
             pair_structuring_min_txs: 3,
             mule_fan_out_min_counterparties: 8,
             mule_fan_out_max_inbound_ratio: 0.15,
+            wash_cycle_min_value: 10_000,
+            wash_cycle_max_hops: 5,
+            wash_cycle_min_value_retained: 0.7,
+            negligible_consideration_ratio: 0.1,
+            dead_letter_retention_days: 30,
+            resolved_flag_retention_days: 730,
+            currency_overrides: BTreeMap::new(),
             delayed_payout_hold_hours: 24,
             auto_quarantine_on_critical: false,
+        }
+    }
+}
+
+/// Longest configurable payout hold (100 years).
+const MAX_HOLD_HOURS: i64 = 876_000;
+const MAX_RETENTION_DAYS: i64 = 36_500;
+
+/// Value thresholds that apply to one currency.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Thresholds {
+    pub pure_currency: i64,
+    pub value_asymmetry: i64,
+    pub pair_structuring: i64,
+    pub wash_min_value: i64,
+}
+
+impl RiskConfig {
+    /// Checks that every threshold is usable.
+    ///
+    /// [`RiskEngine`](crate::RiskEngine) calls this before each poll.
+    ///
+    /// # Errors
+    /// [`EconomyError::InvalidInput`] naming the first unusable field.
+    pub fn validate(&self) -> Result<()> {
+        let invalid = |field: String, reason: String| EconomyError::InvalidInput { field, reason };
+        for (field, ratio) in [
+            ("orderbook_skip_high_ratio", self.orderbook_skip_high_ratio),
+            (
+                "orderbook_skip_critical_ratio",
+                self.orderbook_skip_critical_ratio,
+            ),
+            ("fast_outlier_ratio", self.fast_outlier_ratio),
+        ] {
+            if !(ratio.is_finite() && ratio > 0.0) {
+                return Err(invalid(
+                    field.to_string(),
+                    "must be a finite number above 0".to_string(),
+                ));
+            }
+        }
+        if !(self.mule_fan_out_max_inbound_ratio.is_finite()
+            && self.mule_fan_out_max_inbound_ratio >= 0.0)
+        {
+            return Err(invalid(
+                "mule_fan_out_max_inbound_ratio".to_string(),
+                "must be a finite number, 0 or above".to_string(),
+            ));
+        }
+        if !(self.wash_cycle_min_value_retained > 0.0 && self.wash_cycle_min_value_retained <= 1.0)
+        {
+            return Err(invalid(
+                "wash_cycle_min_value_retained".to_string(),
+                "must be above 0 and at most 1".to_string(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.negligible_consideration_ratio) {
+            return Err(invalid(
+                "negligible_consideration_ratio".to_string(),
+                "must be between 0 and 1".to_string(),
+            ));
+        }
+        for (field, days) in [
+            (
+                "dead_letter_retention_days",
+                self.dead_letter_retention_days,
+            ),
+            (
+                "resolved_flag_retention_days",
+                self.resolved_flag_retention_days,
+            ),
+        ] {
+            if !(1..=MAX_RETENTION_DAYS).contains(&days) {
+                return Err(invalid(
+                    field.to_string(),
+                    format!("must be between 1 and {MAX_RETENTION_DAYS}"),
+                ));
+            }
+        }
+        if !(2..=6).contains(&self.wash_cycle_max_hops) {
+            return Err(invalid(
+                "wash_cycle_max_hops".to_string(),
+                "must be between 2 and 6".to_string(),
+            ));
+        }
+        if self.fast_outlier_max_age_secs < 0 {
+            return Err(invalid(
+                "fast_outlier_max_age_secs".to_string(),
+                "must not be negative".to_string(),
+            ));
+        }
+        if !(1..=MAX_HOLD_HOURS).contains(&self.delayed_payout_hold_hours) {
+            return Err(invalid(
+                "delayed_payout_hold_hours".to_string(),
+                format!("must be between 1 and {MAX_HOLD_HOURS}"),
+            ));
+        }
+        let general = [
+            (
+                "orderbook_skip_min_cheaper",
+                Some(i64::from(self.orderbook_skip_min_cheaper)),
+            ),
+            (
+                "pair_structuring_min_txs",
+                Some(i64::from(self.pair_structuring_min_txs)),
+            ),
+            (
+                "mule_fan_out_min_counterparties",
+                Some(i64::try_from(self.mule_fan_out_min_counterparties).unwrap_or(i64::MAX)),
+            ),
+            (
+                "p2p_pure_currency_threshold",
+                Some(self.p2p_pure_currency_threshold),
+            ),
+            (
+                "p2p_value_asymmetry_threshold",
+                Some(self.p2p_value_asymmetry_threshold),
+            ),
+            (
+                "pair_structuring_threshold",
+                Some(self.pair_structuring_threshold),
+            ),
+            ("wash_cycle_min_value", Some(self.wash_cycle_min_value)),
+        ]
+        .map(|(field, value)| (field.to_string(), value));
+        let overrides = self.currency_overrides.iter().flat_map(|(currency, o)| {
+            [
+                ("p2p_pure_currency_threshold", o.p2p_pure_currency_threshold),
+                (
+                    "p2p_value_asymmetry_threshold",
+                    o.p2p_value_asymmetry_threshold,
+                ),
+                ("pair_structuring_threshold", o.pair_structuring_threshold),
+                ("wash_cycle_min_value", o.wash_cycle_min_value),
+            ]
+            .map(|(field, value)| (format!("currency_overrides.{currency}.{field}"), value))
+        });
+        match general
+            .into_iter()
+            .chain(overrides)
+            .find(|(_, value)| value.is_some_and(|v| v < 1))
+        {
+            Some((field, _)) => Err(invalid(field, "must be 1 or above".to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `returned` is too little to count as something given in exchange for `given`.
+    fn is_negligible(&self, returned: f64, given: f64) -> bool {
+        returned == 0.0 || returned < given * self.negligible_consideration_ratio
+    }
+
+    /// Thresholds for amounts in `currency`, or the general ones when it is not known.
+    pub(crate) fn thresholds(&self, currency: Option<&CurrencyId>) -> Thresholds {
+        let own = currency.and_then(|c| self.currency_overrides.get(c));
+        let pick = |field: fn(&CurrencyThresholds) -> Option<i64>, general: i64| {
+            own.and_then(field).unwrap_or(general)
+        };
+        Thresholds {
+            pure_currency: pick(
+                |o| o.p2p_pure_currency_threshold,
+                self.p2p_pure_currency_threshold,
+            ),
+            value_asymmetry: pick(
+                |o| o.p2p_value_asymmetry_threshold,
+                self.p2p_value_asymmetry_threshold,
+            ),
+            pair_structuring: pick(
+                |o| o.pair_structuring_threshold,
+                self.pair_structuring_threshold,
+            ),
+            wash_min_value: pick(|o| o.wash_cycle_min_value, self.wash_cycle_min_value),
         }
     }
 }
@@ -342,6 +584,9 @@ pub struct RiskEvaluation {
 
 /// Computes the 10% trimmed median of `prices` (dropping top 10% and bottom 10% outliers
 /// so RMT trades cannot poison their own fair market value baseline).
+///
+/// Dropping equally many prices at both ends does not move the middle, so the result equals
+/// the plain median of `prices`; the database computes it that way.
 pub fn compute_trimmed_median(prices: &mut [i64]) -> Option<i64> {
     if prices.is_empty() {
         return None;
@@ -493,22 +738,187 @@ pub fn evaluate_auction_sale(
         }
     }
 
-    let final_score = if rules.is_empty() {
-        0
-    } else {
-        apply_context_modifiers(score, signal.context)
-    };
-    let (severity, action) = classify_score(final_score, true, config.auto_quarantine_on_critical);
-    RiskEvaluation {
-        score: final_score,
-        severity,
-        action,
-        rule_ids: rules,
-        evidence: Value::Object(evidence),
+    conclude(config, score, rules, evidence, true, signal.context)
+}
+
+/// What one participant of a P2P trade gives away.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct P2pSide {
+    /// Amount per currency; entries of zero are ignored.
+    pub currency: BTreeMap<CurrencyId, i64>,
+    /// Number of item stacks.
+    pub item_count: usize,
+}
+
+impl P2pSide {
+    fn amounts(&self) -> impl Iterator<Item = (&CurrencyId, i64)> {
+        self.currency
+            .iter()
+            .filter(|(_, amount)| **amount > 0)
+            .map(|(currency, amount)| (currency, *amount))
+    }
+
+    /// What this side gives beyond what `other` gives back in the same currency.
+    pub(crate) fn net_of<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = (&'a CurrencyId, i64)> {
+        self.amounts().filter_map(|(currency, amount)| {
+            let returned = other.currency.get(currency).copied().unwrap_or(0).max(0);
+            (amount > returned).then(|| (currency, amount - returned))
+        })
     }
 }
 
-/// Evaluates `P2P_PURE_CURRENCY` and `P2P_VALUE_ASYMMETRY` for a P2P trade or direct currency transfer.
+/// Which side of a trade makes a payment without getting anything of matching weight for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Giver {
+    SideA,
+    SideB,
+}
+
+fn money_weight(config: &RiskConfig, side: &P2pSide, other: &P2pSide) -> f64 {
+    side.net_of(other)
+        .map(|(c, amount)| amount as f64 / config.thresholds(Some(c)).pure_currency as f64)
+        .sum()
+}
+
+/// Finds the side whose money is given away rather than exchanged. An item without a reliable
+/// price may be worth anything, so it always counts as an exchange.
+pub(crate) fn one_sided_giver(
+    config: &RiskConfig,
+    side_a: &P2pSide,
+    side_b: &P2pSide,
+    valuations: &[ItemValuation],
+) -> Option<Giver> {
+    let money = [
+        money_weight(config, side_a, side_b),
+        money_weight(config, side_b, side_a),
+    ];
+    let item_weight = |side: &P2pSide, value: fn(&ItemValuation) -> i64| {
+        if side.item_count == 0 {
+            return 0.0;
+        }
+        valuations
+            .iter()
+            .map(|v| {
+                let scale = config.thresholds(v.currency_id.as_ref()).value_asymmetry;
+                value(v) as f64 / scale as f64
+            })
+            .reduce(f64::max)
+            .unwrap_or(f64::INFINITY)
+    };
+    let returned_to_a = money[1] + item_weight(side_b, |v| v.side_b);
+    let returned_to_b = money[0] + item_weight(side_a, |v| v.side_a);
+    if money[0] > 0.0 && config.is_negligible(returned_to_a, money[0]) {
+        Some(Giver::SideA)
+    } else if money[1] > 0.0 && config.is_negligible(returned_to_b, money[1]) {
+        Some(Giver::SideB)
+    } else {
+        None
+    }
+}
+
+/// High-confidence value of all items in a trade, expressed in one currency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemValuation {
+    /// Currency of the values; `None` when they are studio appraisals and the trade contains
+    /// no currency that tells their unit.
+    pub currency_id: Option<CurrencyId>,
+    /// Value of the first side's items.
+    pub side_a: i64,
+    /// Value of the second side's items.
+    pub side_b: i64,
+}
+
+/// Evaluates `P2P_PURE_CURRENCY` and `P2P_VALUE_ASYMMETRY` for a P2P trade in any currencies.
+///
+/// `valuations` holds one entry per currency in which every traded item has a high-confidence
+/// price. Without an entry `P2P_VALUE_ASYMMETRY` does not apply.
+///
+/// Within a currency only the difference between the sides counts. Across currencies amounts
+/// are compared by weight, see [`RiskConfig::negligible_consideration_ratio`]: money coming
+/// back in another currency makes the trade an exchange only when it weighs enough. The
+/// evidence names the side giving more as `giving_side`, `a` or `b`.
+pub fn evaluate_p2p_trade(
+    config: &RiskConfig,
+    side_a: &P2pSide,
+    side_b: &P2pSide,
+    valuations: &[ItemValuation],
+    context: &ContextTags,
+) -> RiskEvaluation {
+    let mut score = 0i32;
+    let mut rules = Vec::new();
+    let mut evidence = serde_json::Map::new();
+
+    // Rule 3: P2P_PURE_CURRENCY (one side gives money and gets no items and at most a token)
+    let giver = match one_sided_giver(config, side_a, side_b, valuations) {
+        Some(Giver::SideA) if side_b.item_count == 0 => Some((side_a, side_b, "a")),
+        Some(Giver::SideB) if side_a.item_count == 0 => Some((side_b, side_a, "b")),
+        _ => None,
+    };
+    let largest_gift = giver.and_then(|(side, other, _)| {
+        side.net_of(other)
+            .map(|(c, amount)| (c, amount, config.thresholds(Some(c)).pure_currency))
+            .filter(|(_, amount, threshold)| amount >= threshold)
+            .max_by_key(|(_, amount, threshold)| amount / threshold)
+    });
+    if let Some((currency, amount, _)) = largest_gift {
+        score += 35;
+        rules.push("P2P_PURE_CURRENCY".to_string());
+        evidence.insert("pure_currency_amount".to_string(), json!(amount));
+        evidence.insert("currency_id".to_string(), json!(currency));
+        evidence.insert("giving_side".to_string(), json!(giver.map(|g| g.2)));
+    }
+
+    // Rule 4: P2P_VALUE_ASYMMETRY (only fires when ALL traded items have confidence == High)
+    if side_a.item_count > 0 || side_b.item_count > 0 {
+        let largest_gap = valuations
+            .iter()
+            .filter_map(|value| {
+                let currency = value.currency_id.as_ref();
+                let total = |side: &P2pSide, items: i64| {
+                    let money = currency.and_then(|c| side.currency.get(c)).copied();
+                    i128::from(money.unwrap_or(0).max(0)) + i128::from(items)
+                };
+                let gap = total(side_a, value.side_a) - total(side_b, value.side_b);
+                let (richer, poorer) = if gap > 0 {
+                    (side_a, side_b)
+                } else {
+                    (side_b, side_a)
+                };
+                let threshold = i128::from(config.thresholds(currency).value_asymmetry);
+                let returned: f64 = poorer
+                    .net_of(richer)
+                    .filter(|(c, _)| Some(*c) != currency)
+                    .map(|(c, amount)| {
+                        amount as f64 / config.thresholds(Some(c)).value_asymmetry as f64
+                    })
+                    .sum();
+                let explained =
+                    !config.is_negligible(returned, gap.abs() as f64 / threshold as f64);
+                (!explained && gap.abs() >= threshold).then_some((
+                    gap.abs() / threshold,
+                    gap,
+                    currency,
+                ))
+            })
+            .max_by_key(|(times_threshold, _, _)| *times_threshold);
+        if let Some((_, gap, currency)) = largest_gap {
+            score += 35;
+            rules.push("P2P_VALUE_ASYMMETRY".to_string());
+            evidence.insert("net_fmv_delta".to_string(), json!(gap.abs().to_string()));
+            evidence.insert("currency_id".to_string(), json!(currency));
+            let side = if gap > 0 { "a" } else { "b" };
+            evidence.insert("giving_side".to_string(), json!(side));
+        }
+    }
+    conclude(config, score, rules, evidence, false, context)
+}
+
+/// Evaluates `P2P_PURE_CURRENCY` and `P2P_VALUE_ASYMMETRY` for an exchange in a single
+/// currency under the general thresholds. See [`evaluate_p2p_trade`] for several currencies
+/// and per-currency thresholds.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_p2p_transfer(
     config: &RiskConfig,
@@ -526,18 +936,16 @@ pub fn evaluate_p2p_transfer(
     let mut evidence = serde_json::Map::new();
 
     // Rule 3: P2P_PURE_CURRENCY (one-sided currency transfer with zero items returned)
-    let a_gives_pure_currency = side_a_currency >= config.p2p_pure_currency_threshold
-        && side_b_currency == 0
-        && side_b_item_count == 0;
-    let b_gives_pure_currency = side_b_currency >= config.p2p_pure_currency_threshold
-        && side_a_currency == 0
-        && side_a_item_count == 0;
+    let net = i128::from(side_a_currency) - i128::from(side_b_currency);
+    let threshold = i128::from(config.p2p_pure_currency_threshold);
+    let a_gives_pure_currency = net >= threshold && side_b_item_count == 0;
+    let b_gives_pure_currency = -net >= threshold && side_a_item_count == 0;
     if a_gives_pure_currency || b_gives_pure_currency {
         score += 35;
         rules.push("P2P_PURE_CURRENCY".to_string());
         evidence.insert(
             "pure_currency_amount".to_string(),
-            json!(side_a_currency.max(side_b_currency)),
+            json!(i64::try_from(net.abs()).unwrap_or(i64::MAX)),
         );
     }
 
@@ -552,150 +960,30 @@ pub fn evaluate_p2p_transfer(
             evidence.insert("net_fmv_delta".to_string(), json!(delta.to_string()));
         }
     }
-
-    let final_score = if rules.is_empty() {
-        0
-    } else {
-        apply_context_modifiers(score, context)
-    };
-    let (severity, action) = classify_score(final_score, false, config.auto_quarantine_on_critical);
-    RiskEvaluation {
-        score: final_score,
-        severity,
-        action,
-        rule_ids: rules,
-        evidence: Value::Object(evidence),
-    }
+    conclude(config, score, rules, evidence, false, context)
 }
 
-/// Evaluates `PAIR_STRUCTURING`, `MULE_FAN_OUT`, and `WASH_CYCLE` on a rolling 24h directed transfer graph.
-///
-/// Each edge in `edges_24h` is `(from_subject, to_subject, value_minor_units)`.
-pub fn evaluate_graph_signals(
+/// Turns the points of the rules that fired into a severity and recommended action.
+pub(crate) fn conclude(
     config: &RiskConfig,
-    focus_sender: &str,
-    focus_receiver: &str,
-    edges_24h: &[(String, String, i64)],
+    score: i32,
+    rule_ids: Vec<String>,
+    evidence: serde_json::Map<String, Value>,
+    is_auction_sale: bool,
     context: &ContextTags,
 ) -> RiskEvaluation {
-    let mut score = 0i32;
-    let mut rules = Vec::new();
-    let mut evidence = serde_json::Map::new();
-
-    // Rule 5: PAIR_STRUCTURING (24h directional net flow A -> B >= threshold across >= 3 txs)
-    let mut pair_ab_sum: i128 = 0;
-    let mut pair_ba_sum: i128 = 0;
-    let mut pair_ab_txs: i32 = 0;
-    for (src, dst, val) in edges_24h {
-        if src == focus_sender && dst == focus_receiver {
-            pair_ab_sum += i128::from(*val);
-            pair_ab_txs += 1;
-        } else if src == focus_receiver && dst == focus_sender {
-            pair_ba_sum += i128::from(*val);
-        }
-    }
-    let net_ab = pair_ab_sum - pair_ba_sum;
-    if pair_ab_txs >= config.pair_structuring_min_txs
-        && net_ab >= i128::from(config.pair_structuring_threshold)
-    {
-        score += 45;
-        rules.push("PAIR_STRUCTURING".to_string());
-        evidence.insert("pair_tx_count".to_string(), json!(pair_ab_txs));
-        evidence.insert("pair_net_value".to_string(), json!(net_ab.to_string()));
-    }
-
-    // Rule 6: MULE_FAN_OUT (sender sends value to >= 8 unique recipients with near-zero inbound)
-    let mut outbound_targets: BTreeSet<&str> = BTreeSet::new();
-    let mut outbound_total: i128 = 0;
-    let mut inbound_total: i128 = 0;
-    for (src, dst, val) in edges_24h {
-        if src == focus_sender && dst != focus_sender {
-            outbound_targets.insert(dst.as_str());
-            outbound_total += i128::from(*val);
-        }
-        if dst == focus_sender && src != focus_sender {
-            inbound_total += i128::from(*val);
-        }
-    }
-    if outbound_targets.len() >= config.mule_fan_out_min_counterparties && outbound_total > 0 {
-        let inbound_ratio = (inbound_total as f64) / (outbound_total as f64);
-        if inbound_ratio <= config.mule_fan_out_max_inbound_ratio {
-            score += 65;
-            rules.push("MULE_FAN_OUT".to_string());
-            evidence.insert(
-                "fan_out_counterparties".to_string(),
-                json!(outbound_targets.len()),
-            );
-            evidence.insert("inbound_ratio".to_string(), json!(inbound_ratio));
-        }
-    }
-
-    // Rule 7: WASH_CYCLE (closed directed transfer loop A -> ... -> A within 24h)
-    if let Some(cycle_path) = detect_wash_cycle(focus_sender, focus_receiver, edges_24h) {
-        score += 55;
-        rules.push("WASH_CYCLE".to_string());
-        evidence.insert("wash_cycle_path".to_string(), json!(cycle_path));
-    }
-
-    let final_score = if rules.is_empty() {
+    let score = if rule_ids.is_empty() {
         0
     } else {
         apply_context_modifiers(score, context)
     };
-    let (severity, action) = classify_score(final_score, false, config.auto_quarantine_on_critical);
+    let (severity, action) =
+        classify_score(score, is_auction_sale, config.auto_quarantine_on_critical);
     RiskEvaluation {
-        score: final_score,
+        score,
         severity,
         action,
-        rule_ids: rules,
+        rule_ids,
         evidence: Value::Object(evidence),
     }
-}
-
-/// Detects a directed cycle containing edge `start -> next` (e.g. `A -> B -> C -> A`)
-/// of length `>= 3` (or direct round-trip `A -> B -> A` if distinct hops exist) via bounded BFS.
-pub fn detect_wash_cycle(
-    start: &str,
-    next: &str,
-    edges: &[(String, String, i64)],
-) -> Option<Vec<String>> {
-    if start == next {
-        return None;
-    }
-    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (src, dst, val) in edges {
-        if *val > 0 && src != dst {
-            adj.entry(src.as_str()).or_default().insert(dst.as_str());
-        }
-    }
-
-    // Search for a path from `next` back to `start` up to depth 5.
-    let mut queue: std::collections::VecDeque<Vec<&str>> = std::collections::VecDeque::new();
-    queue.push_back(vec![start, next]);
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    visited.insert(next);
-
-    while let Some(path) = queue.pop_front() {
-        if path.len() > 6 {
-            continue;
-        }
-        let Some(&last) = path.last() else {
-            continue;
-        };
-        if let Some(neighbors) = adj.get(last) {
-            for &nbr in neighbors {
-                if nbr == start && path.len() >= 3 {
-                    let mut full: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
-                    full.push(start.to_string());
-                    return Some(full);
-                }
-                if nbr != start && visited.insert(nbr) {
-                    let mut next_path = path.clone();
-                    next_path.push(nbr);
-                    queue.push_back(next_path);
-                }
-            }
-        }
-    }
-    None
 }

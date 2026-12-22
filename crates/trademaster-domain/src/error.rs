@@ -246,6 +246,14 @@ pub enum EconomyError {
         provider_tx_id: String,
     },
 
+    /// The operation lost a race for a lock, a connection, or time and was fully rolled back.
+    /// Retrying it unchanged (with the same idempotency key) is safe and expected to succeed.
+    #[error("economy is busy, retry shortly: {message}")]
+    Busy {
+        /// Diagnostic message.
+        message: String,
+    },
+
     /// Storage or unexpected internal failure.
     #[error("internal economy error: {message}")]
     Internal {
@@ -282,7 +290,32 @@ impl EconomyError {
             Self::BidTooLow { .. } => "BidTooLow",
             Self::RollbackBlocked { .. } => "RollbackBlocked",
             Self::AlreadyClawedBack { .. } => "AlreadyClawedBack",
+            Self::Busy { .. } => "Busy",
             Self::Internal { .. } => "Internal",
         }
+    }
+
+    /// Returns `true` when repeating the identical call later can succeed without the caller
+    /// changing anything.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Busy { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_busy_is_retryable() {
+        let busy = EconomyError::Busy {
+            message: "lock timeout".to_string(),
+        };
+        assert_eq!(busy.code(), "Busy");
+        assert!(busy.is_retryable());
+        let internal = EconomyError::Internal {
+            message: "disk full".to_string(),
+        };
+        assert!(!internal.is_retryable());
     }
 }

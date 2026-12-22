@@ -1,12 +1,14 @@
 //! Full lifecycle forensic event log, outbox, rejected attempts, and cursor pagination types.
 
 use crate::auction::AuctionListing;
+use crate::crafting::CraftConsumptionPlan;
 use crate::error::{EconomyError, Result};
 use crate::ids::{
-    AccountId, CharacterId, CorrelationId, EventId, IdempotencyKey, RealmId, SubjectId, TxId,
+    AccountId, CharacterId, ContainerId, CorrelationId, CurrencyId, EventId, IdempotencyKey,
+    InstanceId, RealmId, SubjectId, TemplateId, TxId,
 };
 use crate::trade::TradeSession;
-use crate::types::ItemInstance;
+use crate::types::{BindingPolicy, CurrencyPosting, ItemInstance, ItemLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +67,18 @@ impl FromStr for EventSource {
     }
 }
 
+/// How a LiveOps rollback treats an event found in its target transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackSupport {
+    /// The event carries everything needed to reverse the assets it moved.
+    Reversible,
+    /// The event only accompanies others and needs no reversal of its own. A transaction made up
+    /// of such events alone has nothing to roll back.
+    Companion,
+    /// The event changed state that a rollback cannot undo; the reason is shown to the operator.
+    Unsupported(&'static str),
+}
+
 /// Complete lifecycle event type taxonomy recorded in `ledger.economy_event_log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EventType {
@@ -82,6 +96,8 @@ pub enum EventType {
     ItemLocked,
     /// Item lock released (or force-unlocked by admin).
     ItemUnlocked,
+    /// Bind-on-equip item permanently bound to the character that equipped it.
+    ItemBound,
     /// Item quantity reduced or fully burned.
     ItemBurned,
     /// Currency granted into a bucket via double-entry mint.
@@ -142,13 +158,147 @@ pub enum EventType {
     ChargebackClawback,
     /// Admin reset market price baselines and opened a discovery window.
     MarketBaselineReset,
+    /// Operator accepted the current balances as the total of ledger history that was dropped.
+    LedgerTotalsRebased,
     /// Async risk engine created a new anti-RMT flag.
     RiskFlagCreated,
+    /// Further events made an unresolved risk flag more severe, or brought much more money.
+    RiskFlagEscalated,
     /// Operator resolved/triaged an anti-RMT risk flag.
     RiskFlagResolved,
 }
 
 impl EventType {
+    /// Every event type, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::ItemMinted,
+        Self::ItemSplit,
+        Self::ItemMerged,
+        Self::ItemMovedContainer,
+        Self::ItemMetadataPatched,
+        Self::ItemLocked,
+        Self::ItemUnlocked,
+        Self::ItemBound,
+        Self::ItemBurned,
+        Self::CurrencyGranted,
+        Self::CurrencyTransferred,
+        Self::TradeOpened,
+        Self::TradeItemAdded,
+        Self::TradeItemRemoved,
+        Self::TradeCurrencySet,
+        Self::TradeRevisionBumped,
+        Self::TradeConfirmed,
+        Self::TradeUnconfirmed,
+        Self::TradeCommitted,
+        Self::TradeCancelled,
+        Self::TradeExpired,
+        Self::CircuitBreakerUpdated,
+        Self::TemplateRuleUpdated,
+        Self::AccountQuarantined,
+        Self::SubjectAnonymized,
+        Self::ItemCrafted,
+        Self::AuctionPosted,
+        Self::AuctionBidPlaced,
+        Self::AuctionOutbidRefunded,
+        Self::AuctionSoftCloseExtended,
+        Self::AuctionBuyout,
+        Self::AuctionCancelled,
+        Self::AuctionExpired,
+        Self::AuctionPayoutHeld,
+        Self::AuctionPayoutSettled,
+        Self::RollbackExecuted,
+        Self::ChargebackClawback,
+        Self::MarketBaselineReset,
+        Self::LedgerTotalsRebased,
+        Self::RiskFlagCreated,
+        Self::RiskFlagEscalated,
+        Self::RiskFlagResolved,
+    ];
+
+    /// Classifies this event for `rollback_tx`.
+    ///
+    /// The match is exhaustive on purpose: a new event type must not compile until someone has
+    /// decided whether it can be reversed. An `AuctionExpired` without a sale is refused later,
+    /// from its payload.
+    pub const fn rollback_support(self) -> RollbackSupport {
+        use RollbackSupport::{Companion, Reversible, Unsupported};
+        match self {
+            Self::TradeCommitted
+            | Self::AuctionBuyout
+            | Self::AuctionExpired
+            | Self::ItemMovedContainer
+            | Self::CurrencyTransferred
+            | Self::CurrencyGranted
+            | Self::ItemMinted
+            | Self::ItemCrafted => Reversible,
+            // Emitted inside sales, transfers and crafts, and correct to keep after a reversal: a
+            // lapsed lock stays lapsed, and the outbid player keeps their refund.
+            Self::ItemUnlocked
+            | Self::AuctionOutbidRefunded
+            | Self::AuctionPayoutHeld
+            | Self::RiskFlagCreated
+            | Self::RiskFlagEscalated
+            | Self::RiskFlagResolved => Companion,
+            Self::ItemSplit | Self::ItemMerged => {
+                Unsupported("stack splits and merges cannot be reversed")
+            }
+            Self::ItemMetadataPatched => Unsupported("metadata changes cannot be reversed"),
+            Self::ItemLocked => Unsupported("locks cannot be reversed; unlock the item instead"),
+            Self::ItemBound => Unsupported("binding cannot be reversed"),
+            Self::ItemBurned => Unsupported("burns cannot be reversed; mint a replacement instead"),
+            Self::TradeOpened
+            | Self::TradeItemAdded
+            | Self::TradeItemRemoved
+            | Self::TradeCurrencySet
+            | Self::TradeRevisionBumped
+            | Self::TradeConfirmed
+            | Self::TradeUnconfirmed
+            | Self::TradeCancelled
+            | Self::TradeExpired => {
+                Unsupported("only committed trades can be reversed; cancel an open trade instead")
+            }
+            Self::AuctionPosted
+            | Self::AuctionBidPlaced
+            | Self::AuctionSoftCloseExtended
+            | Self::AuctionCancelled => Unsupported("only completed auction sales can be reversed"),
+            Self::AuctionPayoutSettled => {
+                Unsupported("payout releases cannot be reversed; roll back the sale instead")
+            }
+            Self::CircuitBreakerUpdated
+            | Self::TemplateRuleUpdated
+            | Self::AccountQuarantined
+            | Self::SubjectAnonymized
+            | Self::MarketBaselineReset
+            | Self::LedgerTotalsRebased => {
+                Unsupported("administrative changes cannot be reversed by a rollback")
+            }
+            Self::RollbackExecuted => Unsupported("a rollback cannot itself be rolled back"),
+            Self::ChargebackClawback => Unsupported("chargebacks cannot be reversed"),
+        }
+    }
+
+    /// Returns `true` for the events that give an existing item to another player.
+    pub const fn may_change_item_owner(self) -> bool {
+        matches!(
+            self,
+            Self::ItemMovedContainer
+                | Self::TradeCommitted
+                | Self::AuctionBuyout
+                | Self::AuctionExpired
+        )
+    }
+
+    /// Returns `true` for the events `RollbackPlan::item_fates` needs to judge what became of an
+    /// item: changes of owner, rollbacks that may have undone them, and merges.
+    pub const fn is_item_history(self) -> bool {
+        self.may_change_item_owner() || matches!(self, Self::RollbackExecuted | Self::ItemMerged)
+    }
+
+    /// Returns `true` if [`Self::rollback_support`] is [`RollbackSupport::Reversible`].
+    pub const fn is_reversible(self) -> bool {
+        matches!(self.rollback_support(), RollbackSupport::Reversible)
+    }
+
     /// Canonical database string representation.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -159,6 +309,7 @@ impl EventType {
             Self::ItemMetadataPatched => "ItemMetadataPatched",
             Self::ItemLocked => "ItemLocked",
             Self::ItemUnlocked => "ItemUnlocked",
+            Self::ItemBound => "ItemBound",
             Self::ItemBurned => "ItemBurned",
             Self::CurrencyGranted => "CurrencyGranted",
             Self::CurrencyTransferred => "CurrencyTransferred",
@@ -189,7 +340,9 @@ impl EventType {
             Self::RollbackExecuted => "RollbackExecuted",
             Self::ChargebackClawback => "ChargebackClawback",
             Self::MarketBaselineReset => "MarketBaselineReset",
+            Self::LedgerTotalsRebased => "LedgerTotalsRebased",
             Self::RiskFlagCreated => "RiskFlagCreated",
+            Self::RiskFlagEscalated => "RiskFlagEscalated",
             Self::RiskFlagResolved => "RiskFlagResolved",
         }
     }
@@ -207,6 +360,7 @@ impl FromStr for EventType {
             "ItemMetadataPatched" => Ok(Self::ItemMetadataPatched),
             "ItemLocked" => Ok(Self::ItemLocked),
             "ItemUnlocked" => Ok(Self::ItemUnlocked),
+            "ItemBound" => Ok(Self::ItemBound),
             "ItemBurned" => Ok(Self::ItemBurned),
             "CurrencyGranted" => Ok(Self::CurrencyGranted),
             "CurrencyTransferred" => Ok(Self::CurrencyTransferred),
@@ -237,7 +391,9 @@ impl FromStr for EventType {
             "RollbackExecuted" => Ok(Self::RollbackExecuted),
             "ChargebackClawback" => Ok(Self::ChargebackClawback),
             "MarketBaselineReset" => Ok(Self::MarketBaselineReset),
+            "LedgerTotalsRebased" => Ok(Self::LedgerTotalsRebased),
             "RiskFlagCreated" => Ok(Self::RiskFlagCreated),
+            "RiskFlagEscalated" => Ok(Self::RiskFlagEscalated),
             "RiskFlagResolved" => Ok(Self::RiskFlagResolved),
             other => Err(EconomyError::Internal {
                 message: format!("unknown event_type `{other}`"),
@@ -432,6 +588,10 @@ pub struct CursorPage<T> {
     pub items: Vec<T>,
     /// Opaque keyset cursor (`"<rfc3339>|<uuid>"`) for fetching the next page.
     pub next_cursor: Option<String>,
+    /// `true` when the lineage of a traced item was too large to follow completely, so entries
+    /// of remote relatives are missing from every page.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Builds a GDPR-safe compact JSON snapshot of an [`ItemInstance`] using opaque `owner_subject_id`
@@ -450,6 +610,98 @@ pub fn item_event_snapshot(item: &ItemInstance, owner_subject_id: SubjectId) -> 
         "version": item.version,
         "metadata": item.metadata,
     })
+}
+
+/// Typed form of the JSON written by [`item_event_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSnapshot {
+    /// Item instance.
+    pub instance_id: InstanceId,
+    /// Realm scope.
+    pub realm_id: RealmId,
+    /// Item template.
+    pub template_id: TemplateId,
+    /// Opaque subject ID of the owner.
+    pub owner_subject_id: SubjectId,
+    /// Owning character, if any.
+    pub character_id: Option<CharacterId>,
+    /// Container holding the item.
+    pub container_id: ContainerId,
+    /// Stack quantity.
+    pub quantity: i64,
+    /// Binding policy.
+    pub binding_policy: BindingPolicy,
+    /// Lock, if any.
+    #[serde(default)]
+    pub lock: Option<ItemLock>,
+    /// Optimistic concurrency version.
+    pub version: i64,
+    /// Studio-owned attributes.
+    pub metadata: Value,
+}
+
+impl ItemSnapshot {
+    /// Captures `item` with its owner replaced by the opaque `owner_subject_id`.
+    pub fn new(item: &ItemInstance, owner_subject_id: SubjectId) -> Self {
+        Self {
+            instance_id: item.instance_id,
+            realm_id: item.realm_id.clone(),
+            template_id: item.template_id.clone(),
+            owner_subject_id,
+            character_id: item.character_id.clone(),
+            container_id: item.container_id.clone(),
+            quantity: item.quantity,
+            binding_policy: item.binding_policy,
+            lock: item.lock.clone(),
+            version: item.version,
+            metadata: item.metadata.clone(),
+        }
+    }
+}
+
+/// One stack consumed by a craft, as it was before the craft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CraftConsumedItem {
+    /// The stack before consumption.
+    pub item: ItemSnapshot,
+    /// Units consumed (`> 0`).
+    pub consumed_quantity: i64,
+    /// Units left; `0` means the stack was deleted.
+    pub remaining_quantity: i64,
+}
+
+/// Balanced postings that burned one currency fee of a craft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CraftFeePostings {
+    /// Fee currency.
+    pub currency_id: CurrencyId,
+    /// Player debits followed by the sink credit.
+    pub postings: Vec<CurrencyPosting>,
+}
+
+/// `state_after` payload of [`EventType::ItemCrafted`].
+///
+/// `consumed_items` and `currency_fees` make the craft reversible. They are `None` in events
+/// recorded before they existed, and such crafts cannot be rolled back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CraftEventSnapshot {
+    /// Recipe identifier.
+    pub recipe_id: String,
+    /// Deterministic RNG seed carried with the craft.
+    #[serde(default)]
+    pub rng_seed: Option<String>,
+    /// Per-stack consumption applied.
+    pub consumed: Vec<CraftConsumptionPlan>,
+    /// Items minted by the craft.
+    pub minted_outputs: Vec<ItemSnapshot>,
+    /// Fee postings of all currencies in one list.
+    pub currency_postings: Vec<CurrencyPosting>,
+    /// Full pre-craft state of every consumed stack.
+    #[serde(default)]
+    pub consumed_items: Option<Vec<CraftConsumedItem>>,
+    /// Fee postings grouped by currency.
+    #[serde(default)]
+    pub currency_fees: Option<Vec<CraftFeePostings>>,
 }
 
 /// Builds a GDPR-safe compact JSON snapshot of a [`TradeSession`] using opaque subject IDs.
@@ -504,5 +756,6 @@ pub fn auction_event_snapshot(
         "version": listing.version,
         "expires_at": listing.expires_at,
         "closed_at": listing.closed_at,
+        "escrow_due_at": listing.escrow_due_at,
     })
 }

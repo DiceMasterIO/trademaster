@@ -20,3 +20,7 @@ tracing = { workspace = true }
 trademaster-domain = { workspace = true }
 trademaster-pg = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net"] }

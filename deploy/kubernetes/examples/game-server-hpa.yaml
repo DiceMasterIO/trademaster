@@ -1,0 +1,30 @@
+# Example for YOUR game-server Deployment, which embeds the library. Not part of the
+# kustomization.
+#
+# Connections, with a pool of PgConfig.max_connections = 20 per pod:
+#   to PgBouncer:  maxReplicas 30 (+ surge 5) x 20 = 700, plus 3 workers x 10 = 30: 730,
+#                  below max_client_conn = 1000 of a single PgBouncer replica.
+#   to PostgreSQL: unchanged by scaling pods; PgBouncer caps it at replicas x 20.
+# Without PgBouncer the pods' total must stay below PostgreSQL's max_connections.
+# More pods do not add database capacity.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: game-server
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: game-server
+  minReplicas: 4
+  maxReplicas: 30
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300

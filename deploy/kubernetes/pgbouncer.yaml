@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trademaster-pgbouncer
+  labels:
+    app.kubernetes.io/name: trademaster-pgbouncer
+    app.kubernetes.io/part-of: trademaster
+    app.kubernetes.io/component: pooler
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: trademaster-pgbouncer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trademaster-pgbouncer
+        app.kubernetes.io/part-of: trademaster
+        app.kubernetes.io/component: pooler
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        # The image's postgres user.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pgbouncer
+          # Third-party image, v1.26.2-p0.
+          image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
+          # Bypasses the image's entrypoint, which would generate its own configuration.
+          command: ["/usr/bin/pgbouncer"]
+          args: ["/etc/pgbouncer/config/pgbouncer.ini"]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            tcpSocket: {port: postgres}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: postgres}
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec:
+                # Let the Service drop this pod, then stop once running transactions end.
+                command: ["/bin/sh", "-c", "sleep 5; kill -INT 1; sleep 30"]
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pgbouncer/config
+              readOnly: true
+            - name: userlist
+              mountPath: /etc/pgbouncer/userlist
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: trademaster-pgbouncer
+        - name: userlist
+          secret:
+            secretName: trademaster-database
+            defaultMode: 0440
+            items:
+              - key: userlist.txt
+                path: userlist.txt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trademaster-pgbouncer
+  labels:
+    app.kubernetes.io/name: trademaster-pgbouncer
+    app.kubernetes.io/part-of: trademaster
+spec:
+  selector:
+    app.kubernetes.io/name: trademaster-pgbouncer
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

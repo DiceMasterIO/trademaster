@@ -6,41 +6,44 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  publish-crates:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  verify-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Publish Rust crates in topological order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          cargo publish -p trademaster-domain
-          sleep 30
-          cargo publish -p trademaster-pg
-          sleep 30
-          cargo publish -p trademaster-risk
-          sleep 30
-          cargo publish -p trademaster-cli
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag matches every package version and the changelog
+        run: python3 .github/scripts/check_versions.py "$GITHUB_REF_NAME"
+      - name: Tagged commit is on main
+        run: git merge-base --is-ancestor HEAD origin/main
 
+  # Every publish job needs every build, so a failed build publishes nothing.
   build-python-wheels:
+    needs: [verify-release]
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64
-            manylinux: auto
+            manylinux: "2_28"
           - os: ubuntu-latest
             target: aarch64
-            manylinux: auto
+            manylinux: "2_28"
           - os: macos-latest
             target: aarch64
             manylinux: ""
@@ -49,46 +52,47 @@ jobs:
             manylinux: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --manifest-path crates/trademaster-py/Cargo.toml
+          args: --release --locked --out dist --manifest-path crates/trademaster-py/Cargo.toml
           manylinux: ${{ matrix.manylinux }}
-      - uses: actions/upload-artifact@v4
+      - name: Check distribution contents
+        run: python .github/scripts/check_python_dist.py dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-wheels-${{ matrix.os }}-${{ matrix.target }}
           path: dist
+          if-no-files-found: error
 
   build-python-sdist:
+    needs: [verify-release]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: PyO3/maturin-action@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           args: --out dist --manifest-path crates/trademaster-py/Cargo.toml
-      - uses: actions/upload-artifact@v4
+      - name: Check distribution contents
+        run: python3 .github/scripts/check_python_dist.py dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-sdist
           path: dist
+          if-no-files-found: error
 
-  publish-pypi:
-    needs: [build-python-wheels, build-python-sdist]
-    runs-on: ubuntu-latest
-    environment: pypi
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: python-*
-          merge-multiple: true
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
-
-  build-npm-binaries:
+  # Built in manylinux_2_28 so the addon loads on any glibc >= 2.28.
+  build-npm-linux:
+    needs: [verify-release]
     strategy:
       fail-fast: false
       matrix:
@@ -97,10 +101,41 @@ jobs:
             target: x86_64-unknown-linux-gnu
             pkg: trademaster-linux-x64-gnu
             lib: libtrademaster_js.so
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             pkg: trademaster-linux-arm64-gnu
             lib: libtrademaster_js.so
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build -p trademaster-js --release --locked --target ${{ matrix.target }}
+      - run: .github/scripts/check_glibc.sh target/${{ matrix.target }}/release/${{ matrix.lib }} 2.28
+      - name: Stage native .node binary
+        shell: bash
+        run: |
+          mkdir -p npm-artifacts/${{ matrix.pkg }}
+          cp target/${{ matrix.target }}/release/${{ matrix.lib }} npm-artifacts/${{ matrix.pkg }}/trademaster.node
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-${{ matrix.pkg }}
+          path: npm-artifacts/${{ matrix.pkg }}
+          if-no-files-found: error
+
+  build-npm-native:
+    needs: [verify-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - os: macos-latest
             target: x86_64-apple-darwin
             pkg: trademaster-darwin-x64
@@ -115,31 +150,38 @@ jobs:
             lib: trademaster_js.dll
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - run: cargo build -p trademaster-js --release --target ${{ matrix.target }}
+      - run: cargo build -p trademaster-js --release --locked --target ${{ matrix.target }}
       - name: Stage native .node binary
         shell: bash
         run: |
           mkdir -p npm-artifacts/${{ matrix.pkg }}
           cp target/${{ matrix.target }}/release/${{ matrix.lib }} npm-artifacts/${{ matrix.pkg }}/trademaster.node
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-${{ matrix.pkg }}
           path: npm-artifacts/${{ matrix.pkg }}
+          if-no-files-found: error
 
-  publish-npm:
-    needs: [build-npm-binaries]
+  # Rehearses every npm publish before any registry is written to.
+  npm-preflight:
+    needs: [ci, verify-release, build-python-wheels, build-python-sdist, build-npm-linux, build-npm-native]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: npm-*
           path: npm-staging
@@ -153,21 +195,67 @@ jobs:
       - name: Smoke-test staged Linux x64 platform package
         run: |
           node -e "const b = require('./npm-staging/trademaster-linux-x64-gnu'); if (b.version() !== require('./crates/trademaster-js/package.json').version) throw new Error('version mismatch');"
-      - name: Publish all 5 platform optionalDependency subpackages first
+      - name: Dry-run every npm publish
+        run: .github/scripts/publish-npm.sh npm-staging --dry-run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: staged-npm
+          path: npm-staging
+          if-no-files-found: error
+
+  publish-crates:
+    needs: [ci, verify-release, build-python-wheels, build-python-sdist, build-npm-linux, build-npm-native, npm-preflight]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Publish Rust crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: .github/scripts/publish-crates.sh
+
+  publish-pypi:
+    needs: [ci, verify-release, build-python-wheels, build-python-sdist, build-npm-linux, build-npm-native, npm-preflight]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  publish-npm:
+    needs: [ci, verify-release, build-python-wheels, build-python-sdist, build-npm-linux, build-npm-native, npm-preflight]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: staged-npm
+          path: npm-staging
+      # Platform optionalDependencies go first; the root package depends on them.
+      - name: Publish npm packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          for pkg in \
-            trademaster-linux-x64-gnu \
-            trademaster-linux-arm64-gnu \
-            trademaster-darwin-x64 \
-            trademaster-darwin-arm64 \
-            trademaster-win32-x64-msvc; do
-            echo "Publishing $pkg..."
-            npm publish "npm-staging/$pkg" --access public --provenance
-          done
-      - name: Publish root trademaster npm package
-        working-directory: crates/trademaster-js
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public --provenance
+        run: .github/scripts/publish-npm.sh npm-staging

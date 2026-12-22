@@ -5,133 +5,31 @@
 //! - [`PgEconomy`] — async Tokio-backed PostgreSQL economy engine returning native JS `Promise`s
 //! - [`RiskEngine`] — async anti-RMT outbox consumer & baseline evaluator
 //!
-//! Every [`EconomyError`] is surfaced with a stable `[<ErrorCode>] <message>` prefix so callers
-//! can branch deterministically on machine-readable codes.
+//! `index.js` wraps these classes: it checks object arguments and rebuilds errors as
+//! `TradeMasterError`. Rules for adding a method: take numbers as `convert::Num`, mark
+//! synchronous methods `catch_unwind`, and add it to a view (or the root list) in `index.js`.
+
+mod convert;
+mod options;
 
 use chrono::{DateTime, Duration, Utc};
-use napi::{Error, Result, Status};
+use convert::*;
+use napi::Result;
 use napi_derive::napi;
-use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::str::FromStr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use trademaster_domain::memory::{MemoryConfig, MemoryEngine as RustMemoryEngine};
+use trademaster_domain::memory::MemoryEngine as RustMemoryEngine;
 use trademaster_domain::{
-    AccountId, AdminContext, AuctionSearchFilter, BindingPolicy, CharacterId, Clock, ContainerId,
-    CraftRequest, CurrencyBucket, CurrencyId, EconomyError, FlagId, IdempotencyKey, InstanceId,
-    ListingId, LockKind, LockRef, MetadataPatch, OperatorId, PostAuctionRequest,
+    AuctionSearchFilter, Clock, ContainerId, CraftRequest, PostAuctionRequest,
     PreparedAuctionBuyoutToken, PreparedCraftToken, PreparedTradeCommitToken,
-    PreparedTransferToken, ProviderTxId, RealmId, RollbackMode, SpendPriority, TemplateId,
-    TemplateRule, TradeId, TxId, VirtualClock,
+    PreparedTransferToken, TemplateId, TemplateRule, TemplateRulePatch, VirtualClock,
 };
-use trademaster_pg::{PgConfig, PgEconomy as RustPgEconomy};
-use trademaster_risk::{ContextTags, RiskConfig, RiskEngine as RustRiskEngine, RiskFlagStatus};
-
-fn map_err(err: EconomyError) -> Error {
-    Error::new(Status::GenericFailure, format!("[{}] {}", err.code(), err))
-}
-
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::new(Status::InvalidArg, format!("[InvalidInput] {}", msg.into()))
-}
-
-fn to_val<T: Serialize>(v: &T) -> Result<Value> {
-    serde_json::to_value(v).map_err(|e| invalid(format!("serialization failed: {e}")))
-}
-
-fn from_val<T: DeserializeOwned>(v: Value, label: &str) -> Result<T> {
-    serde_json::from_value(v).map_err(|e| invalid(format!("invalid {label}: {e}")))
-}
-
-fn parse_dt(raw: &str, field: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(|e| invalid(format!("invalid RFC3339 `{field}`: {e}")))
-}
-
-fn parse_opt_dt(raw: Option<String>, field: &str) -> Result<Option<DateTime<Utc>>> {
-    raw.as_deref().map(|s| parse_dt(s, field)).transpose()
-}
-
-fn parse_realm(s: &str) -> Result<RealmId> {
-    RealmId::new(s).map_err(map_err)
-}
-fn parse_account(s: &str) -> Result<AccountId> {
-    AccountId::new(s).map_err(map_err)
-}
-fn parse_opt_char(s: Option<String>) -> Result<Option<CharacterId>> {
-    s.map(|v| CharacterId::new(v).map_err(map_err)).transpose()
-}
-fn parse_currency(s: &str) -> Result<CurrencyId> {
-    CurrencyId::new(s).map_err(map_err)
-}
-fn parse_template(s: &str) -> Result<TemplateId> {
-    TemplateId::new(s).map_err(map_err)
-}
-fn parse_container(s: &str) -> Result<ContainerId> {
-    ContainerId::new(s).map_err(map_err)
-}
-fn parse_idem(s: &str) -> Result<IdempotencyKey> {
-    IdempotencyKey::new(s).map_err(map_err)
-}
-fn parse_lock_ref(s: &str) -> Result<LockRef> {
-    LockRef::new(s).map_err(map_err)
-}
-fn parse_provider_tx(s: &str) -> Result<ProviderTxId> {
-    ProviderTxId::new(s).map_err(map_err)
-}
-fn parse_instance(s: &str) -> Result<InstanceId> {
-    InstanceId::from_str(s).map_err(map_err)
-}
-fn parse_trade(s: &str) -> Result<TradeId> {
-    TradeId::from_str(s).map_err(map_err)
-}
-fn parse_listing(s: &str) -> Result<ListingId> {
-    ListingId::from_str(s).map_err(map_err)
-}
-fn parse_tx(s: &str) -> Result<TxId> {
-    TxId::from_str(s).map_err(map_err)
-}
-fn parse_flag(s: &str) -> Result<FlagId> {
-    FlagId::from_str(s).map_err(map_err)
-}
-fn parse_admin(operator_id: &str, reason: &str) -> Result<AdminContext> {
-    let op = OperatorId::new(operator_id).map_err(map_err)?;
-    AdminContext::new(op, reason).map_err(map_err)
-}
-fn parse_bucket(s: Option<String>, default: &str) -> Result<CurrencyBucket> {
-    CurrencyBucket::from_str(s.as_deref().unwrap_or(default)).map_err(map_err)
-}
-fn parse_binding(s: Option<String>) -> Result<BindingPolicy> {
-    BindingPolicy::from_str(s.as_deref().unwrap_or("unbound")).map_err(map_err)
-}
-fn parse_lock_kind(s: &str) -> Result<LockKind> {
-    LockKind::parse_db_str(s).map_err(map_err)
-}
-fn parse_priority(s: Option<String>) -> Result<SpendPriority> {
-    match s.as_deref().unwrap_or("soonest_expiring_first") {
-        "soonest_expiring_first" => Ok(SpendPriority::SoonestExpiringFirst),
-        "free_before_paid" => Ok(SpendPriority::FreeBeforePaid),
-        "paid_before_free" => Ok(SpendPriority::PaidBeforeFree),
-        other => Err(invalid(format!("unknown spend priority `{other}`"))),
-    }
-}
-fn parse_patch(mode: Option<String>, val: Value) -> Result<MetadataPatch> {
-    match mode.as_deref().unwrap_or("merge_patch") {
-        "merge_patch" => Ok(MetadataPatch::MergePatch(val)),
-        "replace" => Ok(MetadataPatch::Replace(val)),
-        other => Err(invalid(format!("unknown metadata patch mode `{other}`"))),
-    }
-}
-fn parse_rollback_mode(s: &str) -> Result<RollbackMode> {
-    RollbackMode::from_str(s).map_err(map_err)
-}
-fn parse_risk_status(s: &str) -> Result<RiskFlagStatus> {
-    RiskFlagStatus::from_str(s).map_err(map_err)
-}
+use trademaster_pg::{OutboxCursor, PgEconomy as RustPgEconomy};
+use trademaster_risk::RiskEngine as RustRiskEngine;
 
 /// Returns the crate version of the native Trademaster addon.
-#[napi]
+#[napi(catch_unwind)]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
@@ -141,84 +39,85 @@ pub fn version() -> String {
 pub struct MemoryEngine {
     clock: Arc<VirtualClock>,
     inner: RustMemoryEngine,
+    default_receive: ContainerId,
 }
 
 #[napi]
 impl MemoryEngine {
     /// Creates a new in-memory economy engine anchored at `start_time` (RFC3339 UTC).
-    #[napi(constructor)]
-    pub fn new(
-        start_time: Option<String>,
-        max_open_trades_per_account: Option<i64>,
-        max_active_listings_per_account: Option<i64>,
-        prepared_token_ttl_secs: Option<i64>,
-    ) -> Result<Self> {
+    #[napi(constructor, catch_unwind)]
+    pub fn new(start_time: Option<String>, options: Option<Value>) -> Result<Self> {
         let start = match start_time.as_deref() {
             Some(ts) => parse_dt(ts, "startTime")?,
             None => Utc::now(),
         };
         let clock = Arc::new(VirtualClock::new(start));
-        let defaults = MemoryConfig::default();
-        let cfg = MemoryConfig {
-            max_open_trades_per_character: max_open_trades_per_account
-                .unwrap_or(defaults.max_open_trades_per_character),
-            max_active_listings_per_account: max_active_listings_per_account
-                .unwrap_or(defaults.max_active_listings_per_account),
-            prepared_token_ttl: Duration::seconds(prepared_token_ttl_secs.unwrap_or(30)),
-            ..defaults
-        };
+        let cfg = options::memory_config(options)?;
+        let default_receive = cfg.default_trade_receive_container.clone();
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         Ok(Self {
             clock,
             inner: RustMemoryEngine::new(dyn_clock, cfg),
+            default_receive,
         })
     }
 
     /// Advances the deterministic `VirtualClock` by `seconds`.
-    #[napi]
-    pub fn advance_time_secs(&self, seconds: i64) -> String {
-        self.clock.advance(Duration::seconds(seconds));
-        self.clock.now().to_rfc3339()
+    #[napi(catch_unwind)]
+    pub fn advance_time_secs(&self, seconds: Num) -> Result<String> {
+        let delta = duration(int(seconds, "seconds")?, 1, "seconds")?;
+        let latest: DateTime<Utc> = parse_dt("9999-12-31T23:59:59Z", "seconds")?;
+        if self
+            .clock
+            .now()
+            .checked_add_signed(delta)
+            .is_none_or(|t| t > latest)
+        {
+            return Err(invalid("seconds", "the clock cannot pass the year 9999"));
+        }
+        Ok(self.clock.advance(delta).to_rfc3339())
     }
 
     /// Returns the current virtual clock timestamp in RFC3339 UTC format.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn now_iso(&self) -> String {
         self.clock.now().to_rfc3339()
     }
 
     /// Returns a deterministic SHA-256 fingerprint of the entire economy state.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn state_fingerprint(&self) -> Result<String> {
         self.inner.state_fingerprint().map_err(map_err)
     }
 
     /// Runs global conservation-of-mass, lock bijection, and escrow invariant checks.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn verify_invariants(&self) -> Result<Value> {
         to_val(&self.inner.verify_invariants())
     }
 
     /// Returns total non-expired spendable currency balance for an account/character.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn spendable_balance(
         &self,
         realm_id: String,
         account_id: String,
         currency_id: String,
         character_id: Option<String>,
-    ) -> Result<i64> {
+    ) -> Result<Value> {
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
         let ch = parse_opt_char(character_id)?;
         let cur = parse_currency(&currency_id)?;
-        Ok(self
-            .inner
-            .spendable_balance(&realm, &acc, ch.as_ref(), &cur))
+        to_val(
+            &self
+                .inner
+                .spendable_balance(&realm, &acc, ch.as_ref(), &cur),
+        )
     }
 
     /// Reads an item instance by UUID, returning `null` if absent.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn get_item(&self, realm_id: String, instance_id: String) -> Result<Option<Value>> {
         let realm = parse_realm(&realm_id)?;
         let iid = parse_instance(&instance_id)?;
@@ -231,7 +130,7 @@ impl MemoryEngine {
     }
 
     /// Reads an auction listing by UUID, returning `null` if absent.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn get_auction(&self, realm_id: String, listing_id: String) -> Result<Option<Value>> {
         let realm = parse_realm(&realm_id)?;
         let lid = parse_listing(&listing_id)?;
@@ -245,7 +144,7 @@ impl MemoryEngine {
 
     /// Audited admin grant of currency into `paid`, `free`, or `promo_expiring` buckets.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn grant_currency(
         &mut self,
         operator_id: String,
@@ -253,12 +152,13 @@ impl MemoryEngine {
         realm_id: String,
         account_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         bucket: Option<String>,
         character_id: Option<String>,
         expires_at: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
@@ -277,7 +177,7 @@ impl MemoryEngine {
 
     /// Audited admin IAP currency grant linked to an external `providerTxId`.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn grant_currency_with_provider(
         &mut self,
         operator_id: String,
@@ -286,12 +186,13 @@ impl MemoryEngine {
         provider_tx_id: String,
         account_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         bucket: Option<String>,
         character_id: Option<String>,
         expires_at: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let ptx = parse_provider_tx(&provider_tx_id)?;
@@ -311,19 +212,20 @@ impl MemoryEngine {
 
     /// Transfers currency between accounts preserving paid/free/promo bucket provenance.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn transfer_currency(
         &mut self,
         realm_id: String,
         from_account: String,
         to_account: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         priority: Option<String>,
         from_character: Option<String>,
         to_character: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let realm = parse_realm(&realm_id)?;
         let from_acc = parse_account(&from_account)?;
         let to_acc = parse_account(&to_account)?;
@@ -344,7 +246,7 @@ impl MemoryEngine {
 
     /// Audited admin minting of a new item instance.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn mint_item(
         &mut self,
         operator_id: String,
@@ -353,12 +255,13 @@ impl MemoryEngine {
         template_id: String,
         account_id: String,
         container_id: String,
-        quantity: i64,
+        quantity: Num,
         idempotency_key: String,
         binding_policy: Option<String>,
         metadata: Option<Value>,
         character_id: Option<String>,
     ) -> Result<Value> {
+        let quantity = int(quantity, "quantity")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let tpl = parse_template(&template_id)?;
@@ -380,16 +283,17 @@ impl MemoryEngine {
 
     /// Audited admin burn of `quantity` units from an item stack.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn burn_item(
         &mut self,
         operator_id: String,
         reason: String,
         realm_id: String,
         instance_id: String,
-        quantity: i64,
+        quantity: Num,
         idempotency_key: String,
     ) -> Result<Option<Value>> {
+        let quantity = int(quantity, "quantity")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let iid = parse_instance(&instance_id)?;
@@ -404,7 +308,7 @@ impl MemoryEngine {
 
     /// Transfers an item instance between accounts/characters/containers.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn transfer_item(
         &mut self,
         realm_id: String,
@@ -414,8 +318,9 @@ impl MemoryEngine {
         to_container: String,
         idempotency_key: String,
         to_character: Option<String>,
-        expected_version: Option<i64>,
+        expected_version: Option<Num>,
     ) -> Result<Value> {
+        let expected_version = opt_int(expected_version, "expectedVersion")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -442,7 +347,7 @@ impl MemoryEngine {
 
     /// Lock-free Prepare step returning a TOCTOU-safe `PreparedTransferToken`.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn prepare_transfer_item(
         &mut self,
         realm_id: String,
@@ -467,13 +372,13 @@ impl MemoryEngine {
     }
 
     /// Commits a previously prepared transfer token, re-verifying all TOCTOU preconditions.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn commit_prepared_transfer(
         &mut self,
         token: Value,
         idempotency_key: String,
     ) -> Result<Value> {
-        let tok: PreparedTransferToken = from_val(token, "PreparedTransferToken")?;
+        let tok: PreparedTransferToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let item = self
             .inner
@@ -484,15 +389,16 @@ impl MemoryEngine {
     }
 
     /// Splits `splitQty` units out of an existing stack into a new child instance.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn split_item(
         &mut self,
         realm_id: String,
         actor_account: String,
         instance_id: String,
-        split_qty: i64,
+        split_qty: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let split_qty = int(split_qty, "splitQty")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -506,7 +412,7 @@ impl MemoryEngine {
     }
 
     /// Merges `sourceId` into `targetId` when template, owner, binding, and metadata match.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn merge_items(
         &mut self,
         realm_id: String,
@@ -530,18 +436,20 @@ impl MemoryEngine {
 
     /// Updates JSONB item metadata with optimistic version check and optional partial stack split.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn update_metadata(
         &mut self,
         realm_id: String,
         actor_account: String,
         instance_id: String,
-        expected_version: i64,
+        expected_version: Num,
         patch_value: Value,
         idempotency_key: String,
         mode: Option<String>,
-        affect_quantity: Option<i64>,
+        affect_quantity: Option<Num>,
     ) -> Result<Value> {
+        let expected_version = int(expected_version, "expectedVersion")?;
+        let affect_quantity = opt_int(affect_quantity, "affectQuantity")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -565,7 +473,7 @@ impl MemoryEngine {
 
     /// Places a custom expiring lock (`mail`, `guild_bank`, or `custom:<tag>`) on an item.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn lock_item(
         &mut self,
         realm_id: String,
@@ -592,7 +500,7 @@ impl MemoryEngine {
     }
 
     /// Releases a non-trade/non-auction lock when `lockRef` matches.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn unlock_item(
         &mut self,
         realm_id: String,
@@ -615,7 +523,7 @@ impl MemoryEngine {
     }
 
     /// Force-unlocks a custom-locked item (refuses active trade/auction locks).
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn force_unlock_item(
         &mut self,
         operator_id: String,
@@ -636,34 +544,36 @@ impl MemoryEngine {
 
     /// Opens an escrow-backed P2P trade session between two players.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn open_trade(
         &mut self,
         realm_id: String,
         initiator_account: String,
         counterparty_account: String,
-        ttl_secs: i64,
+        ttl_secs: Num,
         idempotency_key: String,
         initiator_character: Option<String>,
         counterparty_character: Option<String>,
         initiator_receive_container: Option<String>,
         counterparty_receive_container: Option<String>,
     ) -> Result<Value> {
+        let ttl_secs = int(ttl_secs, "ttlSecs")?;
         let realm = parse_realm(&realm_id)?;
         let init_acc = parse_account(&initiator_account)?;
         let cp_acc = parse_account(&counterparty_account)?;
         let init_ch = parse_opt_char(initiator_character)?;
         let cp_ch = parse_opt_char(counterparty_character)?;
         let idem = parse_idem(&idempotency_key)?;
-        let ttl = Duration::seconds(ttl_secs);
+        let ttl = duration(ttl_secs, 1, "ttlSecs")?;
         let trade =
             if initiator_receive_container.is_some() || counterparty_receive_container.is_some() {
+                let fallback = self.default_receive.as_str();
                 let init_recv =
-                    parse_container(initiator_receive_container.as_deref().unwrap_or("backpack"))?;
+                    parse_container(initiator_receive_container.as_deref().unwrap_or(fallback))?;
                 let cp_recv = parse_container(
                     counterparty_receive_container
                         .as_deref()
-                        .unwrap_or("backpack"),
+                        .unwrap_or(fallback),
                 )?;
                 self.inner
                     .player()
@@ -681,7 +591,7 @@ impl MemoryEngine {
     }
 
     /// Escrows an item into an open P2P trade.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_trade_item(
         &mut self,
         realm_id: String,
@@ -704,7 +614,7 @@ impl MemoryEngine {
     }
 
     /// Removes an offered item from an open P2P trade.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn remove_trade_item(
         &mut self,
         realm_id: String,
@@ -728,17 +638,18 @@ impl MemoryEngine {
 
     /// Sets escrowed currency offered by `actorAccount` in a P2P trade.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_trade_currency(
         &mut self,
         realm_id: String,
         actor_account: String,
         trade_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         priority: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -754,15 +665,16 @@ impl MemoryEngine {
     }
 
     /// Confirms a trade at `expectedRevision`.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn confirm_trade(
         &mut self,
         realm_id: String,
         actor_account: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -776,15 +688,16 @@ impl MemoryEngine {
     }
 
     /// Atomically commits a mutually confirmed P2P trade at `expectedRevision`.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn commit_trade(
         &mut self,
         realm_id: String,
         actor_account: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -798,13 +711,14 @@ impl MemoryEngine {
     }
 
     /// Lock-free Prepare step returning a TOCTOU-safe `PreparedTradeCommitToken`.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn prepare_trade_commit(
         &mut self,
         realm_id: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let tid = parse_trade(&trade_id)?;
         let tok = self
@@ -816,7 +730,7 @@ impl MemoryEngine {
     }
 
     /// Commits a previously prepared trade token.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn commit_prepared_trade(
         &mut self,
         actor_account: String,
@@ -824,7 +738,7 @@ impl MemoryEngine {
         idempotency_key: String,
     ) -> Result<Value> {
         let actor = parse_account(&actor_account)?;
-        let tok: PreparedTradeCommitToken = from_val(token, "PreparedTradeCommitToken")?;
+        let tok: PreparedTradeCommitToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let trade = self
             .inner
@@ -835,7 +749,7 @@ impl MemoryEngine {
     }
 
     /// Cancels an open P2P trade.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn cancel_trade(
         &mut self,
         realm_id: String,
@@ -856,30 +770,30 @@ impl MemoryEngine {
     }
 
     /// Atomically executes a multi-stack crafting recipe with catalysts and currency fees.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn craft(&mut self, request: Value, idempotency_key: String) -> Result<Value> {
-        let req: CraftRequest = from_val(request, "CraftRequest")?;
+        let req: CraftRequest = from_val(request, "request")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self.inner.player().craft(&req, &idem).map_err(map_err)?;
         to_val(&res)
     }
 
     /// Lock-free Prepare step returning a TOCTOU-safe `PreparedCraftToken`.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn prepare_craft(&mut self, request: Value) -> Result<Value> {
-        let req: CraftRequest = from_val(request, "CraftRequest")?;
+        let req: CraftRequest = from_val(request, "request")?;
         let tok = self.inner.player().prepare_craft(req).map_err(map_err)?;
         to_val(&tok)
     }
 
     /// Commits a previously prepared craft token.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn commit_prepared_craft(
         &mut self,
         token: Value,
         idempotency_key: String,
     ) -> Result<Value> {
-        let tok: PreparedCraftToken = from_val(token, "PreparedCraftToken")?;
+        let tok: PreparedCraftToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
             .inner
@@ -890,9 +804,9 @@ impl MemoryEngine {
     }
 
     /// Posts an escrow-backed auction listing.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn create_auction(&mut self, request: Value, idempotency_key: String) -> Result<Value> {
-        let req: PostAuctionRequest = from_val(request, "PostAuctionRequest")?;
+        let req: PostAuctionRequest = from_val(request, "request")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
             .inner
@@ -904,18 +818,19 @@ impl MemoryEngine {
 
     /// Places a bid on an active auction listing, refunding any outbid bidder atomically.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn place_bid(
         &mut self,
         realm_id: String,
         listing_id: String,
         bidder_account: String,
         receive_container: String,
-        bid_amount: i64,
+        bid_amount: Num,
         idempotency_key: String,
         priority: Option<String>,
         bidder_character: Option<String>,
     ) -> Result<Value> {
+        let bid_amount = int(bid_amount, "bidAmount")?;
         let realm = parse_realm(&realm_id)?;
         let lid = parse_listing(&listing_id)?;
         let bidder = parse_account(&bidder_account)?;
@@ -933,7 +848,7 @@ impl MemoryEngine {
 
     /// Executes an instant buyout on an active auction listing.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn buyout_auction(
         &mut self,
         realm_id: String,
@@ -960,7 +875,7 @@ impl MemoryEngine {
     }
 
     /// Lock-free Prepare step returning a TOCTOU-safe `PreparedAuctionBuyoutToken`.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn prepare_auction_buyout(
         &mut self,
         realm_id: String,
@@ -983,14 +898,14 @@ impl MemoryEngine {
     }
 
     /// Commits a previously prepared auction buyout token.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn commit_prepared_auction_buyout(
         &mut self,
         token: Value,
         idempotency_key: String,
         priority: Option<String>,
     ) -> Result<Value> {
-        let tok: PreparedAuctionBuyoutToken = from_val(token, "PreparedAuctionBuyoutToken")?;
+        let tok: PreparedAuctionBuyoutToken = from_val(token, "token")?;
         let prio = parse_priority(priority)?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
@@ -1002,7 +917,7 @@ impl MemoryEngine {
     }
 
     /// Cancels an active listing with zero bids.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn cancel_auction(
         &mut self,
         realm_id: String,
@@ -1023,34 +938,35 @@ impl MemoryEngine {
     }
 
     /// Searches active auction listings via the CQRS projection.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn search_auctions(&mut self, filter: Value) -> Result<Value> {
-        let f: AuctionSearchFilter = from_val(filter, "AuctionSearchFilter")?;
+        let f: AuctionSearchFilter = from_val(options::drop_null_limit(filter), "filter")?;
         to_val(&self.inner.player().search_auctions(&f))
     }
 
     /// Sets or updates a live-patch template grandfathering rule.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_template_rule(
         &mut self,
         operator_id: String,
         reason: String,
         realm_id: String,
         template_id: String,
-        max_stack_size: Option<i64>,
-        binding_policy: Option<String>,
-        retired: Option<bool>,
-        frozen: Option<bool>,
+        max_stack_size: Num,
+        binding_policy: String,
+        retired: bool,
+        frozen: bool,
     ) -> Result<()> {
+        let max_stack_size = int(max_stack_size, "maxStackSize")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let rule = TemplateRule {
             realm_id: parse_realm(&realm_id)?,
             template_id: parse_template(&template_id)?,
-            max_stack_size: max_stack_size.unwrap_or(999),
-            binding_policy: parse_binding(binding_policy)?,
-            retired: retired.unwrap_or(false),
-            frozen: frozen.unwrap_or(false),
+            max_stack_size,
+            binding_policy: parse_binding(Some(binding_policy))?,
+            retired,
+            frozen,
         };
         self.inner
             .admin()
@@ -1058,8 +974,39 @@ impl MemoryEngine {
             .map_err(map_err)
     }
 
+    /// Changes only the given fields of a template rule; `null` keeps the stored value.
+    #[allow(clippy::too_many_arguments)]
+    #[napi(catch_unwind)]
+    pub fn patch_template_rule(
+        &mut self,
+        operator_id: String,
+        reason: String,
+        realm_id: String,
+        template_id: String,
+        max_stack_size: Option<Num>,
+        binding_policy: Option<String>,
+        retired: Option<bool>,
+        frozen: Option<bool>,
+    ) -> Result<Value> {
+        let ctx = parse_admin(&operator_id, &reason)?;
+        let realm = parse_realm(&realm_id)?;
+        let template = parse_template(&template_id)?;
+        let patch = TemplateRulePatch {
+            max_stack_size: opt_int(max_stack_size, "maxStackSize")?,
+            binding_policy: parse_opt_binding(binding_policy)?,
+            retired,
+            frozen,
+        };
+        let rule = self
+            .inner
+            .admin()
+            .patch_template_rule(&ctx, &realm, &template, patch)
+            .map_err(map_err)?;
+        to_val(&rule)
+    }
+
     /// Pauses or unpauses P2P trading in a realm.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_trading_paused(
         &mut self,
         operator_id: String,
@@ -1074,7 +1021,7 @@ impl MemoryEngine {
     }
 
     /// Pauses or unpauses auction house operations in a realm.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_auctions_paused(
         &mut self,
         operator_id: String,
@@ -1089,7 +1036,7 @@ impl MemoryEngine {
     }
 
     /// Quarantines or unquarantines an account.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_account_quarantine(
         &mut self,
         operator_id: String,
@@ -1108,7 +1055,7 @@ impl MemoryEngine {
     }
 
     /// Places a Delayed Payout Hold on an auction listing until `holdUntil` (RFC3339).
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn set_auction_payout_hold(
         &mut self,
         operator_id: String,
@@ -1130,7 +1077,7 @@ impl MemoryEngine {
     }
 
     /// GDPR-anonymizes an account's external identity without mutating append-only ledger rows.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn anonymize_subject(
         &mut self,
         operator_id: String,
@@ -1151,7 +1098,7 @@ impl MemoryEngine {
 
     /// Executes an audited 3-mode LiveOps rollback (`dry_run`, `strict`, `compensating`).
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn rollback_tx(
         &mut self,
         operator_id: String,
@@ -1176,7 +1123,7 @@ impl MemoryEngine {
 
     /// Executes an audited IAP chargeback clawback by external `providerTxId`.
     #[allow(clippy::too_many_arguments)]
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn execute_chargeback_clawback(
         &mut self,
         operator_id: String,
@@ -1205,8 +1152,9 @@ impl MemoryEngine {
     }
 
     /// Sweeps expired P2P trades.
-    #[napi]
-    pub fn sweep_expired_trades(&mut self, batch_size: Option<u32>) -> Result<u32> {
+    #[napi(catch_unwind)]
+    pub fn sweep_expired_trades(&mut self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?;
         let n = self
             .inner
             .sweeper()
@@ -1216,14 +1164,15 @@ impl MemoryEngine {
     }
 
     /// Sweeps expired custom item locks.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn sweep_expired_locks(&mut self) -> u32 {
         u32::try_from(self.inner.sweeper().sweep_expired_locks()).unwrap_or(u32::MAX)
     }
 
     /// Sweeps expired auctions.
-    #[napi]
-    pub fn sweep_expired_auctions(&mut self, batch_size: Option<u32>) -> Result<u32> {
+    #[napi(catch_unwind)]
+    pub fn sweep_expired_auctions(&mut self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?;
         let n = self
             .inner
             .sweeper()
@@ -1233,8 +1182,9 @@ impl MemoryEngine {
     }
 
     /// Releases matured delayed auction payouts.
-    #[napi]
-    pub fn sweep_due_auction_payouts(&mut self, batch_size: Option<u32>) -> Result<u32> {
+    #[napi(catch_unwind)]
+    pub fn sweep_due_auction_payouts(&mut self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?;
         let n = self
             .inner
             .sweeper()
@@ -1243,15 +1193,67 @@ impl MemoryEngine {
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
+    /// Binds a bind-on-equip item to the character equipping it.
+    #[napi(catch_unwind)]
+    pub fn bind_item(
+        &mut self,
+        realm_id: String,
+        actor_account: String,
+        instance_id: String,
+        character_id: String,
+        idempotency_key: String,
+    ) -> Result<Value> {
+        let realm = parse_realm(&realm_id)?;
+        let actor = parse_account(&actor_account)?;
+        let iid = parse_instance(&instance_id)?;
+        let ch = parse_char(&character_id)?;
+        let idem = parse_idem(&idempotency_key)?;
+        let item = self
+            .inner
+            .player()
+            .bind_item(&realm, &actor, iid, &ch, &idem)
+            .map_err(map_err)?;
+        to_val(&item)
+    }
+
+    /// Like `setAuctionPayoutHold`, but never shortens an existing hold.
+    #[napi(catch_unwind)]
+    pub fn extend_auction_payout_hold(
+        &mut self,
+        operator_id: String,
+        reason: String,
+        realm_id: String,
+        listing_id: String,
+        hold_until: String,
+    ) -> Result<Value> {
+        let ctx = parse_admin(&operator_id, &reason)?;
+        let realm = parse_realm(&realm_id)?;
+        let lid = parse_listing(&listing_id)?;
+        let until = parse_dt(&hold_until, "holdUntil")?;
+        let res = self
+            .inner
+            .admin()
+            .extend_auction_payout_hold(&ctx, &realm, lid, until)
+            .map_err(map_err)?;
+        to_val(&res)
+    }
+
+    /// Forgets expired idempotency records, returning how many.
+    #[napi(catch_unwind)]
+    pub fn prune_idempotency_keys(&mut self) -> u32 {
+        u32::try_from(self.inner.sweeper().prune_idempotency_keys()).unwrap_or(u32::MAX)
+    }
+
     /// Forensic cursor-paginated replay of a P2P trade timeline.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn debug_trade(
         &self,
         realm_id: String,
         trade_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let tid = parse_trade(&trade_id)?;
         let page = self
@@ -1268,14 +1270,15 @@ impl MemoryEngine {
     }
 
     /// Forensic cursor-paginated replay of an auction listing timeline.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn debug_listing(
         &self,
         realm_id: String,
         listing_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let lid = parse_listing(&listing_id)?;
         let page = self
@@ -1292,14 +1295,15 @@ impl MemoryEngine {
     }
 
     /// Forensic cursor-paginated lineage tree of an item instance.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn trace_item(
         &self,
         realm_id: String,
         instance_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let iid = parse_instance(&instance_id)?;
         let page = self
@@ -1316,7 +1320,7 @@ impl MemoryEngine {
     }
 
     /// Forensic cursor-paginated chronological timeline for an account (or opaque SubjectId UUID).
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn debug_player(
         &self,
         realm_id: String,
@@ -1324,8 +1328,9 @@ impl MemoryEngine {
         from_ts: Option<String>,
         to_ts: Option<String>,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
         let from_dt = parse_opt_dt(from_ts, "fromTs")?;
@@ -1354,21 +1359,10 @@ pub struct PgEconomy {
 
 #[napi]
 impl PgEconomy {
-    /// Connects to PostgreSQL using `databaseUrl` and optional schema/pool tuning.
+    /// Connects to PostgreSQL using `databaseUrl` and an optional options object.
     #[napi]
-    pub async fn connect(
-        database_url: String,
-        schema: Option<String>,
-        max_connections: Option<u32>,
-        pgbouncer_transaction_pooling: Option<bool>,
-    ) -> Result<Self> {
-        let mut cfg = PgConfig::with_schema(schema.as_deref().unwrap_or("ledger"));
-        if let Some(m) = max_connections {
-            cfg.max_connections = m;
-        }
-        if let Some(p) = pgbouncer_transaction_pooling {
-            cfg.pgbouncer_transaction_pooling = p;
-        }
+    pub async fn connect(database_url: String, options: Option<Value>) -> Result<Self> {
+        let cfg = options::pg_config(options)?;
         let inner = RustPgEconomy::connect(&database_url, cfg)
             .await
             .map_err(map_err)?;
@@ -1376,7 +1370,7 @@ impl PgEconomy {
     }
 
     /// Returns the configured PostgreSQL schema namespace.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn schema(&self) -> String {
         self.inner.config().schema.clone()
     }
@@ -1420,16 +1414,18 @@ impl PgEconomy {
         account_id: String,
         currency_id: String,
         character_id: Option<String>,
-    ) -> Result<i64> {
+    ) -> Result<Value> {
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
         let ch = parse_opt_char(character_id)?;
         let cur = parse_currency(&currency_id)?;
-        self.inner
+        let balance = self
+            .inner
             .player()
             .spendable_balance(&realm, &acc, ch.as_ref(), &cur)
             .await
-            .map_err(map_err)
+            .map_err(map_err)?;
+        to_val(&balance)
     }
 
     /// Reads an item instance by UUID, returning `null` if absent.
@@ -1470,12 +1466,13 @@ impl PgEconomy {
         realm_id: String,
         account_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         bucket: Option<String>,
         character_id: Option<String>,
         expires_at: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
@@ -1504,12 +1501,13 @@ impl PgEconomy {
         provider_tx_id: String,
         account_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         bucket: Option<String>,
         character_id: Option<String>,
         expires_at: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let ptx = parse_provider_tx(&provider_tx_id)?;
@@ -1548,12 +1546,13 @@ impl PgEconomy {
         from_account: String,
         to_account: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         priority: Option<String>,
         from_character: Option<String>,
         to_character: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let realm = parse_realm(&realm_id)?;
         let from_acc = parse_account(&from_account)?;
         let to_acc = parse_account(&to_account)?;
@@ -1592,12 +1591,13 @@ impl PgEconomy {
         template_id: String,
         account_id: String,
         container_id: String,
-        quantity: i64,
+        quantity: Num,
         idempotency_key: String,
         binding_policy: Option<String>,
         metadata: Option<Value>,
         character_id: Option<String>,
     ) -> Result<Value> {
+        let quantity = int(quantity, "quantity")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let tpl = parse_template(&template_id)?;
@@ -1636,9 +1636,10 @@ impl PgEconomy {
         reason: String,
         realm_id: String,
         instance_id: String,
-        quantity: i64,
+        quantity: Num,
         idempotency_key: String,
     ) -> Result<Option<Value>> {
+        let quantity = int(quantity, "quantity")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let iid = parse_instance(&instance_id)?;
@@ -1664,8 +1665,9 @@ impl PgEconomy {
         to_container: String,
         idempotency_key: String,
         to_character: Option<String>,
-        expected_version: Option<i64>,
+        expected_version: Option<Num>,
     ) -> Result<Value> {
+        let expected_version = opt_int(expected_version, "expectedVersion")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -1725,7 +1727,7 @@ impl PgEconomy {
         token: Value,
         idempotency_key: String,
     ) -> Result<Value> {
-        let tok: PreparedTransferToken = from_val(token, "PreparedTransferToken")?;
+        let tok: PreparedTransferToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let item = self
             .inner
@@ -1743,9 +1745,10 @@ impl PgEconomy {
         realm_id: String,
         actor_account: String,
         instance_id: String,
-        split_qty: i64,
+        split_qty: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let split_qty = int(split_qty, "splitQty")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -1791,12 +1794,14 @@ impl PgEconomy {
         realm_id: String,
         actor_account: String,
         instance_id: String,
-        expected_version: i64,
+        expected_version: Num,
         patch_value: Value,
         idempotency_key: String,
         mode: Option<String>,
-        affect_quantity: Option<i64>,
+        affect_quantity: Option<Num>,
     ) -> Result<Value> {
+        let expected_version = int(expected_version, "expectedVersion")?;
+        let affect_quantity = opt_int(affect_quantity, "affectQuantity")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let iid = parse_instance(&instance_id)?;
@@ -1901,28 +1906,30 @@ impl PgEconomy {
         realm_id: String,
         initiator_account: String,
         counterparty_account: String,
-        ttl_secs: i64,
+        ttl_secs: Num,
         idempotency_key: String,
         initiator_character: Option<String>,
         counterparty_character: Option<String>,
         initiator_receive_container: Option<String>,
         counterparty_receive_container: Option<String>,
     ) -> Result<Value> {
+        let ttl_secs = int(ttl_secs, "ttlSecs")?;
         let realm = parse_realm(&realm_id)?;
         let init_acc = parse_account(&initiator_account)?;
         let cp_acc = parse_account(&counterparty_account)?;
         let init_ch = parse_opt_char(initiator_character)?;
         let cp_ch = parse_opt_char(counterparty_character)?;
         let idem = parse_idem(&idempotency_key)?;
-        let ttl = Duration::seconds(ttl_secs);
+        let ttl = duration(ttl_secs, 1, "ttlSecs")?;
         let trade =
             if initiator_receive_container.is_some() || counterparty_receive_container.is_some() {
+                let fallback = self.inner.config().default_trade_receive_container.as_str();
                 let init_recv =
-                    parse_container(initiator_receive_container.as_deref().unwrap_or("backpack"))?;
+                    parse_container(initiator_receive_container.as_deref().unwrap_or(fallback))?;
                 let cp_recv = parse_container(
                     counterparty_receive_container
                         .as_deref()
-                        .unwrap_or("backpack"),
+                        .unwrap_or(fallback),
                 )?;
                 self.inner
                     .player()
@@ -2014,10 +2021,11 @@ impl PgEconomy {
         actor_account: String,
         trade_id: String,
         currency_id: String,
-        amount: i64,
+        amount: Num,
         idempotency_key: String,
         priority: Option<String>,
     ) -> Result<Value> {
+        let amount = int(amount, "amount")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -2040,9 +2048,10 @@ impl PgEconomy {
         realm_id: String,
         actor_account: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -2063,9 +2072,10 @@ impl PgEconomy {
         realm_id: String,
         actor_account: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
         idempotency_key: String,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let actor = parse_account(&actor_account)?;
         let tid = parse_trade(&trade_id)?;
@@ -2085,8 +2095,9 @@ impl PgEconomy {
         &self,
         realm_id: String,
         trade_id: String,
-        expected_revision: i64,
+        expected_revision: Num,
     ) -> Result<Value> {
+        let expected_revision = int(expected_revision, "expectedRevision")?;
         let realm = parse_realm(&realm_id)?;
         let tid = parse_trade(&trade_id)?;
         let tok = self
@@ -2107,7 +2118,7 @@ impl PgEconomy {
         idempotency_key: String,
     ) -> Result<Value> {
         let actor = parse_account(&actor_account)?;
-        let tok: PreparedTradeCommitToken = from_val(token, "PreparedTradeCommitToken")?;
+        let tok: PreparedTradeCommitToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let trade = self
             .inner
@@ -2143,7 +2154,7 @@ impl PgEconomy {
     /// Atomically executes a multi-stack crafting recipe with catalysts and currency fees.
     #[napi]
     pub async fn craft(&self, request: Value, idempotency_key: String) -> Result<Value> {
-        let req: CraftRequest = from_val(request, "CraftRequest")?;
+        let req: CraftRequest = from_val(request, "request")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
             .inner
@@ -2157,7 +2168,7 @@ impl PgEconomy {
     /// Lock-free Prepare step returning a TOCTOU-safe `PreparedCraftToken`.
     #[napi]
     pub async fn prepare_craft(&self, request: Value) -> Result<Value> {
-        let req: CraftRequest = from_val(request, "CraftRequest")?;
+        let req: CraftRequest = from_val(request, "request")?;
         let tok = self
             .inner
             .player()
@@ -2174,7 +2185,7 @@ impl PgEconomy {
         token: Value,
         idempotency_key: String,
     ) -> Result<Value> {
-        let tok: PreparedCraftToken = from_val(token, "PreparedCraftToken")?;
+        let tok: PreparedCraftToken = from_val(token, "token")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
             .inner
@@ -2188,7 +2199,7 @@ impl PgEconomy {
     /// Posts an escrow-backed auction listing.
     #[napi]
     pub async fn create_auction(&self, request: Value, idempotency_key: String) -> Result<Value> {
-        let req: PostAuctionRequest = from_val(request, "PostAuctionRequest")?;
+        let req: PostAuctionRequest = from_val(request, "request")?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
             .inner
@@ -2208,11 +2219,12 @@ impl PgEconomy {
         listing_id: String,
         bidder_account: String,
         receive_container: String,
-        bid_amount: i64,
+        bid_amount: Num,
         idempotency_key: String,
         priority: Option<String>,
         bidder_character: Option<String>,
     ) -> Result<Value> {
+        let bid_amount = int(bid_amount, "bidAmount")?;
         let realm = parse_realm(&realm_id)?;
         let lid = parse_listing(&listing_id)?;
         let bidder = parse_account(&bidder_account)?;
@@ -2299,7 +2311,7 @@ impl PgEconomy {
         idempotency_key: String,
         priority: Option<String>,
     ) -> Result<Value> {
-        let tok: PreparedAuctionBuyoutToken = from_val(token, "PreparedAuctionBuyoutToken")?;
+        let tok: PreparedAuctionBuyoutToken = from_val(token, "token")?;
         let prio = parse_priority(priority)?;
         let idem = parse_idem(&idempotency_key)?;
         let res = self
@@ -2336,7 +2348,7 @@ impl PgEconomy {
     /// Queries the CQRS `auction_search_projection` without locking hot auction rows.
     #[napi]
     pub async fn search_auctions(&self, filter: Value) -> Result<Value> {
-        let f: AuctionSearchFilter = from_val(filter, "AuctionSearchFilter")?;
+        let f: AuctionSearchFilter = from_val(options::drop_null_limit(filter), "filter")?;
         let rows = self
             .inner
             .player()
@@ -2355,25 +2367,58 @@ impl PgEconomy {
         reason: String,
         realm_id: String,
         template_id: String,
-        max_stack_size: Option<i64>,
-        binding_policy: Option<String>,
-        retired: Option<bool>,
-        frozen: Option<bool>,
+        max_stack_size: Num,
+        binding_policy: String,
+        retired: bool,
+        frozen: bool,
     ) -> Result<()> {
+        let max_stack_size = int(max_stack_size, "maxStackSize")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let rule = TemplateRule {
             realm_id: parse_realm(&realm_id)?,
             template_id: parse_template(&template_id)?,
-            max_stack_size: max_stack_size.unwrap_or(999),
-            binding_policy: parse_binding(binding_policy)?,
-            retired: retired.unwrap_or(false),
-            frozen: frozen.unwrap_or(false),
+            max_stack_size,
+            binding_policy: parse_binding(Some(binding_policy))?,
+            retired,
+            frozen,
         };
         self.inner
             .admin()
             .set_template_rule(&ctx, &rule)
             .await
             .map_err(map_err)
+    }
+
+    /// Changes only the given fields of a template rule; `null` keeps the stored value.
+    #[allow(clippy::too_many_arguments)]
+    #[napi]
+    pub async fn patch_template_rule(
+        &self,
+        operator_id: String,
+        reason: String,
+        realm_id: String,
+        template_id: String,
+        max_stack_size: Option<Num>,
+        binding_policy: Option<String>,
+        retired: Option<bool>,
+        frozen: Option<bool>,
+    ) -> Result<Value> {
+        let ctx = parse_admin(&operator_id, &reason)?;
+        let realm = parse_realm(&realm_id)?;
+        let template = parse_template(&template_id)?;
+        let patch = TemplateRulePatch {
+            max_stack_size: opt_int(max_stack_size, "maxStackSize")?,
+            binding_policy: parse_opt_binding(binding_policy)?,
+            retired,
+            frozen,
+        };
+        let rule = self
+            .inner
+            .admin()
+            .patch_template_rule(&ctx, &realm, &template, patch)
+            .await
+            .map_err(map_err)?;
+        to_val(&rule)
     }
 
     /// Pauses or unpauses P2P trading in a realm.
@@ -2541,31 +2586,32 @@ impl PgEconomy {
         reason: String,
         realm_id: String,
         template_ids: Vec<String>,
-        discovery_hours: Option<i64>,
+        discovery_hours: Option<Num>,
     ) -> Result<i64> {
+        let discovery_hours = opt_int(discovery_hours, "discoveryHours")?;
         let ctx = parse_admin(&operator_id, &reason)?;
         let realm = parse_realm(&realm_id)?;
         let tpls: Vec<TemplateId> = template_ids
             .iter()
             .map(|s| parse_template(s))
             .collect::<Result<_>>()?;
+        let window: Duration = duration(discovery_hours.unwrap_or(24), 3600, "discoveryHours")?;
         let updated = self
             .inner
             .admin()
-            .reset_market_baseline(
-                &ctx,
-                &realm,
-                &tpls,
-                Duration::hours(discovery_hours.unwrap_or(24)),
-            )
+            .reset_market_baseline(&ctx, &realm, &tpls, window)
             .await
             .map_err(map_err)?;
         Ok(i64::try_from(updated).unwrap_or(i64::MAX))
     }
 
     /// Sweeps expired P2P trades.
+    ///
+    /// Returns only the number completed; rows that failed are invisible here. Use `sweepAll`
+    /// to see them.
     #[napi]
-    pub async fn sweep_expired_trades(&self, batch_size: Option<i64>) -> Result<u32> {
+    pub async fn sweep_expired_trades(&self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
         let n = self
             .inner
             .sweeper()
@@ -2576,8 +2622,12 @@ impl PgEconomy {
     }
 
     /// Sweeps expired custom item locks.
+    ///
+    /// Returns only the number completed; rows that failed are invisible here. Use `sweepAll`
+    /// to see them.
     #[napi]
-    pub async fn sweep_expired_locks(&self, batch_size: Option<i64>) -> Result<i64> {
+    pub async fn sweep_expired_locks(&self, batch_size: Option<Num>) -> Result<i64> {
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
         let n = self
             .inner
             .sweeper()
@@ -2588,8 +2638,12 @@ impl PgEconomy {
     }
 
     /// Sweeps expired auctions.
+    ///
+    /// Returns only the number completed; rows that failed are invisible here. Use `sweepAll`
+    /// to see them.
     #[napi]
-    pub async fn sweep_expired_auctions(&self, batch_size: Option<i64>) -> Result<u32> {
+    pub async fn sweep_expired_auctions(&self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
         let n = self
             .inner
             .sweeper()
@@ -2600,8 +2654,12 @@ impl PgEconomy {
     }
 
     /// Releases matured delayed auction payouts.
+    ///
+    /// Returns only the number completed; rows that failed are invisible here. Use `sweepAll`
+    /// to see them.
     #[napi]
-    pub async fn sweep_due_auction_payouts(&self, batch_size: Option<i64>) -> Result<u32> {
+    pub async fn sweep_due_auction_payouts(&self, batch_size: Option<Num>) -> Result<u32> {
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
         let n = self
             .inner
             .sweeper()
@@ -2620,18 +2678,214 @@ impl PgEconomy {
             .maintain_singleton()
             .await
             .map_err(map_err)?;
-        to_val(&rep)
+        report(&rep)
     }
 
     /// Detaches weekly partitions older than `retentionDays` for zero-vacuum Parquet/S3 archival.
     #[napi]
     pub async fn detach_expired_partitions(
         &self,
-        retention_days: Option<i64>,
+        retention_days: Option<Num>,
     ) -> Result<Vec<String>> {
+        let retention_days = opt_int(retention_days, "retentionDays")?;
+        let days = options::retention_days(retention_days)?;
         self.inner
             .sweeper()
-            .detach_expired_partitions(retention_days.unwrap_or(90))
+            .detach_expired_partitions(days)
+            .await
+            .map_err(map_err)
+    }
+
+    /// Binds a bind-on-equip item to the character equipping it.
+    #[napi]
+    pub async fn bind_item(
+        &self,
+        realm_id: String,
+        actor_account: String,
+        instance_id: String,
+        character_id: String,
+        idempotency_key: String,
+    ) -> Result<Value> {
+        let realm = parse_realm(&realm_id)?;
+        let actor = parse_account(&actor_account)?;
+        let iid = parse_instance(&instance_id)?;
+        let ch = parse_char(&character_id)?;
+        let idem = parse_idem(&idempotency_key)?;
+        let item = self
+            .inner
+            .player()
+            .bind_item(&realm, &actor, iid, &ch, &idem)
+            .await
+            .map_err(map_err)?;
+        to_val(&item)
+    }
+
+    /// Like `setAuctionPayoutHold`, but never shortens an existing hold.
+    #[napi]
+    pub async fn extend_auction_payout_hold(
+        &self,
+        operator_id: String,
+        reason: String,
+        realm_id: String,
+        listing_id: String,
+        hold_until: String,
+    ) -> Result<Value> {
+        let ctx = parse_admin(&operator_id, &reason)?;
+        let realm = parse_realm(&realm_id)?;
+        let lid = parse_listing(&listing_id)?;
+        let until = parse_dt(&hold_until, "holdUntil")?;
+        let res = self
+            .inner
+            .admin()
+            .extend_auction_payout_hold(&ctx, &realm, lid, until)
+            .await
+            .map_err(map_err)?;
+        to_val(&res)
+    }
+
+    /// Repairs archived ledger totals for history that no longer exists; `execute: false`
+    /// only reports.
+    #[napi]
+    pub async fn rebase_ledger_totals(
+        &self,
+        operator_id: String,
+        reason: String,
+        realm_id: String,
+        execute: bool,
+    ) -> Result<Value> {
+        let ctx = parse_admin(&operator_id, &reason)?;
+        let realm = parse_realm(&realm_id)?;
+        let res = self
+            .inner
+            .admin()
+            .rebase_ledger_totals(&ctx, &realm, execute)
+            .await
+            .map_err(map_err)?;
+        to_val(&res)
+    }
+
+    /// Runs every sweep and maintenance. Failures are part of the result (`ok`, `failures`,
+    /// `error`), not a rejection.
+    #[napi]
+    pub async fn sweep_all(&self, batch_size: Option<Num>) -> Result<Value> {
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
+        let summary = self
+            .inner
+            .sweeper()
+            .sweep_all(batch_size.unwrap_or(100))
+            .await;
+        let mut value = report(&summary)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("ok".to_string(), Value::Bool(summary.is_ok()));
+        }
+        Ok(value)
+    }
+
+    /// Lists detached weekly partitions that still exist.
+    #[napi]
+    pub async fn list_detached_partitions(&self) -> Result<Vec<String>> {
+        self.inner
+            .sweeper()
+            .list_detached_partitions()
+            .await
+            .map_err(map_err)
+    }
+
+    /// Detaches expired partitions, reporting the ones that failed.
+    #[napi]
+    pub async fn detach_partitions(&self, retention_days: Option<Num>) -> Result<Value> {
+        let retention_days = opt_int(retention_days, "retentionDays")?;
+        let days = options::retention_days(retention_days)?;
+        let res = self
+            .inner
+            .sweeper()
+            .detach_partitions(days)
+            .await
+            .map_err(map_err)?;
+        report(&res)
+    }
+
+    /// Writes a detached partition and its manifest under `outputDir`.
+    #[napi]
+    pub async fn export_detached_partition(
+        &self,
+        table_name: String,
+        output_dir: String,
+        compress_gzip: Option<bool>,
+    ) -> Result<Value> {
+        let dir = PathBuf::from(output_dir);
+        let res = self
+            .inner
+            .sweeper()
+            .export_detached_partition(&table_name, &dir, compress_gzip.unwrap_or(true))
+            .await
+            .map_err(map_err)?;
+        to_val(&res)
+    }
+
+    /// Drops a detached partition table. This destroys its rows.
+    #[napi]
+    pub async fn drop_detached_partition(&self, table_name: String) -> Result<bool> {
+        self.inner
+            .sweeper()
+            .drop_detached_partition(&table_name)
+            .await
+            .map_err(map_err)
+    }
+
+    /// Detaches, exports and optionally drops expired partitions. Check `failures`.
+    #[napi]
+    pub async fn archive_expired_partitions(&self, options: Value) -> Result<Value> {
+        let parsed = options::archive_options(options)?;
+        let res = self
+            .inner
+            .sweeper()
+            .archive_expired_partitions(&parsed)
+            .await
+            .map_err(map_err)?;
+        report(&res)
+    }
+
+    /// Registers an outbox consumer; a no-op if it exists.
+    #[napi]
+    pub async fn outbox_register(&self, consumer_id: String) -> Result<()> {
+        self.inner
+            .outbox()
+            .register(&consumer_id)
+            .await
+            .map_err(map_err)
+    }
+
+    /// Forgets an outbox consumer. Returns `false` if unknown.
+    #[napi]
+    pub async fn outbox_unregister(&self, consumer_id: String) -> Result<bool> {
+        self.inner
+            .outbox()
+            .unregister(&consumer_id)
+            .await
+            .map_err(map_err)
+    }
+
+    /// Returns up to `limit` events after the consumer's cursor without moving it.
+    #[napi]
+    pub async fn outbox_poll(&self, consumer_id: String, limit: Option<Num>) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?.map(i64::from);
+        let events = self
+            .inner
+            .outbox()
+            .poll(&consumer_id, limit.unwrap_or(100))
+            .await
+            .map_err(map_err)?;
+        to_val(&events)
+    }
+
+    /// Acknowledges every event up to and including `cursor`.
+    #[napi]
+    pub async fn outbox_ack(&self, consumer_id: String, cursor: Value) -> Result<bool> {
+        let cursor: OutboxCursor = from_val(cursor, "cursor")?;
+        self.inner
+            .outbox()
+            .ack(&consumer_id, &cursor)
             .await
             .map_err(map_err)
     }
@@ -2643,8 +2897,9 @@ impl PgEconomy {
         realm_id: String,
         trade_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let tid = parse_trade(&trade_id)?;
         let page = self
@@ -2668,8 +2923,9 @@ impl PgEconomy {
         realm_id: String,
         listing_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let lid = parse_listing(&listing_id)?;
         let page = self
@@ -2693,8 +2949,9 @@ impl PgEconomy {
         realm_id: String,
         instance_id: String,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let iid = parse_instance(&instance_id)?;
         let page = self
@@ -2720,8 +2977,9 @@ impl PgEconomy {
         from_ts: Option<String>,
         to_ts: Option<String>,
         cursor: Option<String>,
-        limit: Option<u32>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?;
         let realm = parse_realm(&realm_id)?;
         let acc = parse_account(&account_id)?;
         let from_dt = parse_opt_dt(from_ts, "fromTs")?;
@@ -2752,14 +3010,10 @@ pub struct RiskEngine {
 #[napi]
 impl RiskEngine {
     /// Creates a `RiskEngine` attached to an existing `PgEconomy` handle.
-    #[napi(constructor)]
+    #[napi(constructor, catch_unwind)]
     pub fn new(economy: &PgEconomy, config: Option<Value>) -> Result<Self> {
-        let cfg = match config {
-            Some(v) => from_val::<RiskConfig>(v, "RiskConfig")?,
-            None => RiskConfig::default(),
-        };
         Ok(Self {
-            inner: RustRiskEngine::new(economy.inner.clone(), cfg),
+            inner: RustRiskEngine::new(economy.inner.clone(), options::risk_config(config)?),
         })
     }
 
@@ -2791,23 +3045,67 @@ impl RiskEngine {
         base.as_ref().map(to_val).transpose()
     }
 
-    /// Consumes new outbox events for `consumerId`, evaluates all 7 RMT rules (optionally
-    /// applying `contextTags` dampeners/multipliers), and emits risk flags.
+    /// Consumes new outbox events for `consumerId`, evaluates all 7 RMT rules and emits risk
+    /// flags. `contextTags` lists `{ subjects: [a, b], tags }`, applied to that pair only.
     #[napi]
     pub async fn poll_outbox(
         &self,
         consumer_id: Option<String>,
-        batch_size: Option<i64>,
+        batch_size: Option<Num>,
         context_tags: Option<Value>,
     ) -> Result<Value> {
         let cid = consumer_id.as_deref().unwrap_or("default");
-        let ctx_tags: ContextTags = match context_tags {
-            Some(v) => from_val(v, "ContextTags")?,
-            None => ContextTags::default(),
-        };
+        let context = options::ContextByPair::parse(context_tags)?;
+        let batch_size = opt_count(batch_size, "batchSize")?.map(i64::from);
         let flags = self
             .inner
-            .poll_outbox_with_context(cid, batch_size.unwrap_or(200), |_, _| ctx_tags.clone())
+            .poll_outbox_with_context(cid, batch_size.unwrap_or(200), |_, involved| {
+                context.resolve(involved)
+            })
+            .await
+            .map_err(map_err)?;
+        to_val(&flags)
+    }
+
+    /// Lists events that could not be evaluated, or not completely, newest first.
+    #[napi]
+    pub async fn list_dead_letters(
+        &self,
+        include_resolved: Option<bool>,
+        limit: Option<Num>,
+    ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?.map(i64::from);
+        let letters = self
+            .inner
+            .list_dead_letters(include_resolved.unwrap_or(false), limit.unwrap_or(100))
+            .await
+            .map_err(map_err)?;
+        to_val(&letters)
+    }
+
+    /// Counts unresolved dead letters, of one consumer or of all.
+    #[napi]
+    pub async fn count_dead_letters(&self, consumer_id: Option<String>) -> Result<i64> {
+        self.inner
+            .count_dead_letters(consumer_id.as_deref())
+            .await
+            .map_err(map_err)
+    }
+
+    /// Evaluates the event of a dead letter again and returns the flags it raises. Rejects,
+    /// and keeps the dead letter, when it fails again. `contextTags` as for `pollOutbox`.
+    #[napi]
+    pub async fn retry_dead_letter(
+        &self,
+        dead_letter_id: String,
+        context_tags: Option<Value>,
+    ) -> Result<Value> {
+        let id = uuid::Uuid::parse_str(&dead_letter_id)
+            .map_err(|e| crate::convert::invalid("deadLetterId", e.to_string()))?;
+        let context = options::ContextByPair::parse(context_tags)?;
+        let flags = self
+            .inner
+            .retry_dead_letter_with_context(id, |_, involved| context.resolve(involved))
             .await
             .map_err(map_err)?;
         to_val(&flags)
@@ -2819,8 +3117,9 @@ impl RiskEngine {
         &self,
         realm_id: String,
         status: Option<String>,
-        limit: Option<i64>,
+        limit: Option<Num>,
     ) -> Result<Value> {
+        let limit = opt_count(limit, "limit")?.map(i64::from);
         let realm = parse_realm(&realm_id)?;
         let st = status.as_deref().map(parse_risk_status).transpose()?;
         let flags = self

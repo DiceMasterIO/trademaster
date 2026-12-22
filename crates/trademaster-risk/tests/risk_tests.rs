@@ -1,9 +1,14 @@
 //! Pure rule scoring tests and live PostgreSQL outbox anti-RMT integration tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../trademaster-pg/tests/common/mod.rs"]
+mod common;
+mod support;
+
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::sync::Arc;
+use support::settle;
 use trademaster_domain::{
     AccountId, AdminContext, BindingPolicy, ContainerId, CurrencyBucket, CurrencyId, EventType,
     IdempotencyKey, OperatorId, PostAuctionRequest, RealmId, SpendPriority, TemplateId,
@@ -11,9 +16,9 @@ use trademaster_domain::{
 };
 use trademaster_pg::{PgConfig, PgEconomy};
 use trademaster_risk::{
-    AuctionSaleSignal, ConfidenceLevel, ContextTags, MarketPriceBaseline, RiskAction, RiskConfig,
-    RiskEngine, RiskFlagStatus, RiskSeverity, compute_trimmed_median, evaluate_auction_sale,
-    evaluate_graph_signals, evaluate_p2p_transfer,
+    AuctionSaleSignal, ConfidenceLevel, ContextTags, GraphSignals, MarketPriceBaseline, RiskAction,
+    RiskConfig, RiskEngine, RiskFlagStatus, RiskSeverity, TransferEdge, compute_trimmed_median,
+    evaluate_auction_sale, evaluate_graph_signals, evaluate_p2p_transfer,
 };
 use uuid::Uuid;
 
@@ -136,17 +141,29 @@ fn trimmed_median_and_all_seven_anti_rmt_rules() {
     assert!(asym.rule_ids.contains(&"P2P_VALUE_ASYMMETRY".to_string()));
 
     // Rules 5, 6, 7: PAIR_STRUCTURING (+45), MULE_FAN_OUT (+65), WASH_CYCLE (+55)
+    let gold = CurrencyId::new("gold").unwrap();
+    let edge = |from: &str, to: &str, amount: i64, minute: i64| TransferEdge {
+        from: from.to_string(),
+        to: to.to_string(),
+        currency_id: gold.clone(),
+        amount,
+        occurred_at: t0() + Duration::minutes(minute),
+        one_sided: true,
+        auction: false,
+    };
     let mut edges = vec![
-        ("mule".to_string(), "buyer1".to_string(), 20_000),
-        ("mule".to_string(), "buyer1".to_string(), 20_000),
-        ("mule".to_string(), "buyer1".to_string(), 20_000),
-        ("buyer1".to_string(), "hop2".to_string(), 10_000),
-        ("hop2".to_string(), "mule".to_string(), 100), // closes wash cycle while keeping inbound ratio tiny!
+        edge("mule", "buyer1", 20_000, 1),
+        edge("mule", "buyer1", 20_000, 2),
+        // Money that comes back to the buyer when the mule pays again.
+        edge("buyer1", "hop2", 20_000, 3),
+        edge("hop2", "mule", 19_000, 4),
     ];
     for i in 2..=9 {
-        edges.push(("mule".to_string(), format!("buyer{i}"), 15_000));
+        edges.push(edge("mule", &format!("buyer{i}"), 15_000, 5));
     }
-    let g_eval = evaluate_graph_signals(&cfg, "mule", "buyer1", &edges, &ContextTags::default());
+    let focus = edge("mule", "buyer1", 20_000, 6);
+    let signals = GraphSignals::from_edges(&cfg, &focus, &edges);
+    let g_eval = evaluate_graph_signals(&cfg, &gold, &signals, &ContextTags::default());
     assert!(g_eval.rule_ids.contains(&"PAIR_STRUCTURING".to_string()));
     assert!(g_eval.rule_ids.contains(&"MULE_FAN_OUT".to_string()));
     assert!(g_eval.rule_ids.contains(&"WASH_CYCLE".to_string()));
@@ -176,7 +193,6 @@ async fn pg_risk_engine_outbox_orderbook_skip_and_gm_triage() {
     let realm = RealmId::new("eu-rmt").unwrap();
     let seller = AccountId::new("gold_seller").unwrap();
     let buyer = AccountId::new("rmt_buyer").unwrap();
-    let honest = AccountId::new("honest_trader").unwrap();
     let gold = CurrencyId::new("gold").unwrap();
     let bag = ContainerId::new("backpack").unwrap();
     let tpl = TemplateId::new("linen_cloth").unwrap();
@@ -197,8 +213,9 @@ async fn pg_risk_engine_outbox_orderbook_skip_and_gm_triage() {
         .await
         .unwrap();
 
-    // Post 4 cheap honest listings at 100g each on the order book.
+    // Four honest traders each offer one at 100g; offers of one seller would count once.
     for i in 0..4 {
+        let honest = AccountId::new(format!("honest_trader_{i}")).unwrap();
         let it = econ
             .admin()
             .mint_item(
@@ -297,6 +314,7 @@ async fn pg_risk_engine_outbox_orderbook_skip_and_gm_triage() {
     let updated_baselines = risk.refresh_baselines().await.unwrap();
     assert_eq!(updated_baselines, 1);
 
+    settle(&econ).await;
     let flags = risk.poll_outbox("test_consumer", 100).await.unwrap();
     assert!(
         !flags.is_empty(),
@@ -336,7 +354,7 @@ async fn pg_risk_engine_outbox_orderbook_skip_and_gm_triage() {
         e,
         TimelineEntry::Committed(ev) if ev.event_type == EventType::RiskFlagResolved
     )));
-    let webhook_alerts: i64 = sqlx::query_scalar(&format!(
+    let webhook_alerts: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COUNT(*) FROM {schema}.outbox_events WHERE event_type = 'RiskFlagCreated'"
     ))
     .fetch_one(econ.pool())
@@ -364,7 +382,7 @@ async fn pg_risk_engine_outbox_orderbook_skip_and_gm_triage() {
         .unwrap();
     assert_eq!(base.confidence_level, ConfidenceLevel::Unpriced);
 
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
 }
@@ -504,6 +522,7 @@ async fn pg_risk_p2p_trade_committed_asymmetry_wash_cycle_and_context_tags() {
 
     // Poll with guild/friend dampener FIRST on consumer "guild_view" -> score 35 - 25 = 10 -> 0 flags!
     let risk = RiskEngine::new(econ.clone(), RiskConfig::default());
+    settle(&econ).await;
     let dampened = risk
         .poll_outbox_with_context("guild_view", 100, |_, _| ContextTags {
             same_guild: true,
@@ -518,6 +537,7 @@ async fn pg_risk_p2p_trade_committed_asymmetry_wash_cycle_and_context_tags() {
     );
 
     // Poll with new-account multiplier on consumer "live_worker" -> P2P_VALUE_ASYMMETRY (35 + 25 = 60 High)!
+    settle(&econ).await;
     let p2p_flags = risk
         .poll_outbox_with_context("live_worker", 100, |_, _| ContextTags {
             same_guild: false,
@@ -596,6 +616,7 @@ async fn pg_risk_p2p_trade_committed_asymmetry_wash_cycle_and_context_tags() {
             .unwrap();
     }
 
+    settle(&econ).await;
     let cycle_flags = risk.poll_outbox("live_worker", 200).await.unwrap();
     assert!(
         cycle_flags
@@ -621,7 +642,7 @@ async fn pg_risk_p2p_trade_committed_asymmetry_wash_cycle_and_context_tags() {
         TimelineEntry::Committed(ev) if ev.event_type == EventType::RiskFlagCreated
     )));
 
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
 }

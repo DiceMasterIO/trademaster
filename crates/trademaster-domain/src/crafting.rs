@@ -4,17 +4,20 @@
 use crate::error::{EconomyError, Result};
 use crate::ids::{
     AccountId, CharacterId, ContainerId, CurrencyId, InstanceId, RealmId, TemplateId, TxId,
+    reject_nul,
 };
 use crate::types::{
     BindingPolicy, CurrencyPosting, ItemInstance, SpendPriority, checked_add_i64,
-    validate_split_or_consume,
+    validate_metadata, validate_split_or_consume,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// Input material requirement consuming `total_quantity` across one or more candidate stacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CraftItemInput {
     /// Expected template ID for every candidate stack.
     pub template_id: TemplateId,
@@ -26,6 +29,7 @@ pub struct CraftItemInput {
 
 /// Catalyst or tool required to be owned and unlocked by the crafter without being consumed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CraftCatalyst {
     /// Catalyst item instance ID.
     pub instance_id: InstanceId,
@@ -35,6 +39,7 @@ pub struct CraftCatalyst {
 
 /// Currency fee burned to a striped crafting sink during crafting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CraftCurrencyFee {
     /// Fee currency identifier.
     pub currency_id: CurrencyId,
@@ -46,6 +51,7 @@ pub struct CraftCurrencyFee {
 
 /// Pre-resolved item output minted atomically upon successful craft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CraftOutputSpec {
     /// Output item template identifier.
     pub template_id: TemplateId,
@@ -64,6 +70,7 @@ pub struct CraftOutputSpec {
 /// Passing a pre-committed `rng_seed` and pre-resolved `outputs` ensures PostgreSQL
 /// transient serialization retries (`40001`/`40P01`) never re-roll rare crafting drops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CraftRequest {
     /// Realm isolation scope.
     pub realm_id: RealmId,
@@ -93,6 +100,23 @@ impl CraftRequest {
                 field: "recipe_id".to_string(),
                 reason: "recipe_id must not be empty".to_string(),
             });
+        }
+        reject_nul("recipe_id", &self.recipe_id)?;
+        if let Some(seed) = &self.rng_seed {
+            reject_nul("rng_seed", seed)?;
+        }
+        self.validate_output_metadata()?;
+        let mut tools = BTreeSet::new();
+        for catalyst in &self.catalysts {
+            if !tools.insert(catalyst.instance_id) {
+                return Err(EconomyError::InvalidInput {
+                    field: "catalysts".to_string(),
+                    reason: format!(
+                        "item `{}` cannot satisfy more than one catalyst requirement",
+                        catalyst.instance_id
+                    ),
+                });
+            }
         }
         if self.inputs.is_empty() && self.currency_fees.is_empty() {
             return Err(EconomyError::InvalidInput {
@@ -138,6 +162,13 @@ impl CraftRequest {
             }
         }
         Ok(())
+    }
+
+    /// Bounds the metadata of every output; required before the request is hashed.
+    pub fn validate_output_metadata(&self) -> Result<()> {
+        self.outputs
+            .iter()
+            .try_for_each(|out| validate_metadata("metadata", &out.metadata))
     }
 }
 

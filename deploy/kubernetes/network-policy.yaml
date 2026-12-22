@@ -1,0 +1,92 @@
+# Needs a network plugin that enforces NetworkPolicy. Set the PostgreSQL address range below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trademaster-pgbouncer
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: trademaster-pgbouncer
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: trademaster-worker
+        # Game-server pods of any namespace that carry this label.
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              trademaster.io/database-client: "true"
+      ports:
+        - {protocol: TCP, port: 5432}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8 # PostgreSQL
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trademaster-worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: trademaster-worker
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # Metrics scrapes. Kubelet probes are not subject to NetworkPolicy.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: trademaster-pgbouncer
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trademaster-migrate
+  labels:
+    app.kubernetes.io/component: migration # applied together with the Job
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: trademaster-migrate
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8 # PostgreSQL
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

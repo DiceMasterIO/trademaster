@@ -1,0 +1,10 @@
+# Raw sqlx constructors default to named server-side prepared statements, which leak on
+# the server and break behind a transaction pooler. Go through `trademaster_pg::stmt`.
+disallowed-methods = [
+    { path = "sqlx::query", reason = "use trademaster_pg::stmt::query" },
+    { path = "sqlx::query_as", reason = "use trademaster_pg::stmt::query_as" },
+    { path = "sqlx::query_scalar", reason = "use trademaster_pg::stmt::query_scalar" },
+    { path = "sqlx::query_with", reason = "use trademaster_pg::stmt::query" },
+    { path = "sqlx::query_as_with", reason = "use trademaster_pg::stmt::query_as" },
+    { path = "sqlx::query_scalar_with", reason = "use trademaster_pg::stmt::query_scalar" },
+]

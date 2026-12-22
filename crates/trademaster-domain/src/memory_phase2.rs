@@ -8,30 +8,37 @@ use super::{
 };
 use crate::auction::{
     AuctionBidResult, AuctionListing, AuctionSearchFilter, AuctionSearchRow,
-    AuctionSettlementResult, AuctionStatus, PayoutStatus, PostAuctionRequest,
+    AuctionSettlementResult, AuctionStatus, OrderBookSnapshot, PayoutStatus, PostAuctionRequest,
+    assess_payout_hold, unit_price,
 };
+use crate::clock::saturating_deadline;
 use crate::crafting::{CraftRequest, CraftResult, plan_multi_stack_consumption};
 use crate::error::{EconomyError, Result};
 use crate::events::{
-    CursorPage, EntityRef, EntityType, EventSource, EventType, TimelineEntry,
-    auction_event_snapshot, item_event_snapshot,
+    CraftConsumedItem, CraftEventSnapshot, CraftFeePostings, CursorPage, EntityRef, EntityType,
+    EventSource, EventType, ItemSnapshot, TimelineEntry, auction_event_snapshot,
+    item_event_snapshot,
 };
 use crate::ids::{
     AccountId, CharacterId, ContainerId, CorrelationId, CurrencyId, IdempotencyKey, InstanceId,
     ListingId, LockRef, ProviderTxId, RealmId, SubjectId, TxId,
 };
 use crate::liveops::{
-    ChargebackResult, IapGrantRecord, RollbackCurrencyDelta, RollbackItemAssessment,
-    RollbackItemStatus, RollbackMode, RollbackReport,
+    AccountAmount, ChargebackResult, CraftInputRestore, ItemFate, ItemHistoryEvent,
+    RollbackBalanceCheck, RollbackItemAssessment, RollbackItemReturn, RollbackItemStatus,
+    RollbackLeg, RollbackMode, RollbackPlan, RollbackReport, RollbackSale, SalePayoutState,
+    assess_consumed_item, assess_created_item, assess_returned_item, check_rollback_balances,
+    describe_rollback_obstacle, expired_credit_warnings, redirect_promo_legs,
 };
 use crate::prepare::{PreparedAuctionBuyoutToken, PreparedCraftToken, canonical_request_hash};
 use crate::trade::EscrowCurrencyLeg;
 use crate::types::{
     AdminContext, CurrencyAccount, CurrencyBucket, CurrencyPosting, ItemInstance, ItemLock,
-    LockKind, SpendPriority, apply_merge_patch, checked_add_i64, escrow_auction_bid_account_key,
-    escrow_auction_deposit_account_key, escrow_auction_payout_account_key, plan_spend_split,
-    player_currency_account_key, system_sink_stripe, validate_new_or_growing_stack,
-    validate_transfer_binding,
+    LockKind, SpendPriority, account_key_expiry, apply_merge_patch, checked_add_i64,
+    escrow_auction_bid_account_key, escrow_auction_deposit_account_key,
+    escrow_auction_payout_account_key, plan_spend_split, plan_spend_split_outliving,
+    player_currency_account_key, proceeds_expiry, system_sink_stripe, validate_leaves_account,
+    validate_new_or_growing_stack,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -96,6 +103,125 @@ impl MemoryEngine {
             })
             .count();
         i64::try_from(cnt).unwrap_or(i64::MAX)
+    }
+
+    /// Moves the deadline of every listing that was live at `paused_at` by the pause length.
+    pub(super) fn extend_auctions_after_pause(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        paused_at: DateTime<Utc>,
+        tx_id: TxId,
+        corr: CorrelationId,
+        now: DateTime<Utc>,
+    ) {
+        let ids: Vec<ListingId> = self
+            .auctions
+            .values()
+            .filter(|l| &l.realm_id == realm_id && l.status == AuctionStatus::Active)
+            .map(|l| l.listing_id)
+            .collect();
+        for listing_id in ids {
+            let Some(mut listing) = self.auctions.get(&listing_id).cloned() else {
+                continue;
+            };
+            let previous = listing.expires_at;
+            let legs = |l: &AuctionListing| -> Vec<EscrowCurrencyLeg> {
+                (l.bid_escrow_legs.iter().chain(&l.deposit_escrow_legs))
+                    .cloned()
+                    .collect()
+            };
+            let legs_before = legs(&listing);
+            let extended = listing.extend_for_pause(paused_at, now);
+            for (before, after) in legs_before.iter().zip(legs(&listing)) {
+                self.ensure_renewed_bucket(&before.source_account_key, &after.source_account_key);
+            }
+            let deadline = listing.expires_at;
+            self.auctions.insert(listing_id, listing);
+            if !extended {
+                continue;
+            }
+            self.record_event(
+                realm_id,
+                tx_id,
+                corr,
+                None,
+                None,
+                Some(ctx.operator_id.to_string()),
+                None,
+                EventSource::GmCli,
+                EventType::AuctionSoftCloseExtended,
+                Some("auctions_resumed".to_string()),
+                Some(json!({ "expires_at": previous })),
+                Some(json!({ "expires_at": deadline })),
+                vec![EntityRef::new(EntityType::Listing, listing_id.to_string())],
+                now,
+            );
+        }
+    }
+
+    fn auctions_paused(&self, realm_id: &RealmId) -> bool {
+        self.breakers
+            .get(realm_id)
+            .is_some_and(|b| b.auctions_paused_reason.is_some())
+    }
+
+    /// Summarizes what `buyer` could have bought instead of `listing` at its sale price.
+    fn order_book_at_sale(
+        &self,
+        listing: &AuctionListing,
+        buyer: &AccountId,
+        sale_unit_price: i64,
+        now: DateTime<Utc>,
+    ) -> OrderBookSnapshot {
+        let alternatives = self
+            .auctions
+            .values()
+            .filter(|l| l.is_alternative_to(listing, buyer, now))
+            .filter_map(|l| {
+                l.buyout_price
+                    .map(|price| (&l.seller_account_id, unit_price(price, l.quantity)))
+            });
+        OrderBookSnapshot::new(sale_unit_price, alternatives)
+    }
+
+    /// Credits `legs` to the seller of `listing`, see [`proceeds_expiry`]. Creates the target accounts and returns what each is owed.
+    fn seller_credits(
+        &mut self,
+        listing: &AuctionListing,
+        seller_owner_id: &AccountId,
+        legs: &[EscrowCurrencyLeg],
+        now: DateTime<Utc>,
+    ) -> Vec<AccountAmount> {
+        let times = listing.settlement_times(now);
+        legs.iter()
+            .map(|leg| {
+                let bucket = leg.bucket;
+                let expires_at = proceeds_expiry(leg.expires_at, &times);
+                let account_key = player_currency_account_key(
+                    &listing.realm_id,
+                    seller_owner_id.as_str(),
+                    listing.seller_character_id.as_ref(),
+                    &listing.currency_id,
+                    bucket,
+                    expires_at,
+                );
+                self.ensure_currency_account(
+                    account_key.clone(),
+                    &listing.realm_id,
+                    seller_owner_id,
+                    listing.seller_character_id.clone(),
+                    &listing.currency_id,
+                    bucket,
+                    expires_at,
+                    false,
+                );
+                AccountAmount {
+                    account_key,
+                    amount: leg.amount,
+                }
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -186,22 +312,7 @@ impl MemoryEngine {
             None
         };
 
-        // Precompute exact seller payout destination account keys for both immediate & delayed settlement rollback.
-        let mut seller_payout_legs = Vec::new();
-        for leg in &seller_legs {
-            let seller_key = player_currency_account_key(
-                &listing.realm_id,
-                &seller_owner_str,
-                listing.seller_character_id.as_ref(),
-                &listing.currency_id,
-                leg.bucket,
-                leg.expires_at,
-            );
-            seller_payout_legs.push(json!({
-                "account_key": seller_key,
-                "amount": leg.amount,
-            }));
-        }
+        let seller_payout_legs = self.seller_credits(&listing, &seller_owner_id, &seller_legs, now);
         let buyer_payment_legs: Vec<Value> = payment_legs
             .iter()
             .map(|leg| {
@@ -212,8 +323,25 @@ impl MemoryEngine {
             })
             .collect();
 
+        let appraised_value = item.metadata.get("appraised_value").and_then(Value::as_i64);
+        let sale_unit_price = unit_price(sale_price, listing.quantity);
+        let book = self.order_book_at_sale(&listing, buyer_account, sale_unit_price, now);
+        let screening = self.config.payout_screening;
+        let order_book_skip = screening.is_order_book_skip(sale_unit_price, &book, appraised_value);
+        let (payout_hold_until, payout_hold_reasons) = assess_payout_hold(
+            now,
+            payout_hold_until,
+            self.config.auction_payout_review_window,
+            &screening,
+            order_book_skip,
+        )
+        .filter(|_| seller_net > 0)
+        .map_or((None, Vec::new()), |(until, reasons)| {
+            (Some(until), reasons)
+        });
+
         // Credit seller net payout immediately or place into delayed payout hold escrow.
-        let payout_held = payout_hold_until.is_some_and(|h| h > now) && seller_net > 0;
+        let payout_held = payout_hold_until.is_some();
         let payout_escrow_key = if seller_net > 0 {
             if payout_held {
                 let payout_key = escrow_auction_payout_account_key(
@@ -241,30 +369,10 @@ impl MemoryEngine {
                 listing.payout_escrow_legs = seller_legs;
                 Some(payout_key)
             } else {
-                for leg in &seller_legs {
-                    let seller_key = player_currency_account_key(
-                        &listing.realm_id,
-                        &seller_owner_str,
-                        listing.seller_character_id.as_ref(),
-                        &listing.currency_id,
-                        leg.bucket,
-                        leg.expires_at,
-                    );
-                    self.ensure_currency_account(
-                        seller_key.clone(),
-                        &listing.realm_id,
-                        &seller_owner_id,
-                        listing.seller_character_id.clone(),
-                        &listing.currency_id,
-                        leg.bucket,
-                        leg.expires_at,
-                        false,
-                    );
-                    postings.push(CurrencyPosting {
-                        account_key: seller_key,
-                        delta: leg.amount,
-                    });
-                }
+                postings.extend(seller_payout_legs.iter().map(|leg| CurrencyPosting {
+                    account_key: leg.account_key.clone(),
+                    delta: leg.amount,
+                }));
                 listing.payout_status = PayoutStatus::Settled;
                 listing.payout_hold_until = None;
                 listing.payout_amount = seller_net;
@@ -289,19 +397,19 @@ impl MemoryEngine {
                 account_key: dep_key,
                 delta: -deposit_refunded,
             });
-            for leg in &listing.deposit_escrow_legs {
-                postings.push(CurrencyPosting {
+            let refund = (listing.deposit_escrow_legs.iter())
+                .map(|leg| CurrencyPosting {
                     account_key: leg.source_account_key.clone(),
                     delta: leg.amount,
-                });
-            }
+                })
+                .collect();
+            postings.append(&mut self.redirect_refunds(refund));
             listing.deposit_escrow_legs.clear();
         }
 
         self.apply_postings(&listing.realm_id, &listing.currency_id, &postings)?;
 
         // Capture pre-sale ownership/container metadata before delivering item to buyer.
-        let appraised_value = item.metadata.get("appraised_value").and_then(Value::as_i64);
         let item_moves = vec![json!({
             "instance_id": item.instance_id,
             "template_id": &item.template_id,
@@ -312,6 +420,8 @@ impl MemoryEngine {
             "after_owner_subject_id": buyer_subj,
             "before_character_id": &item.character_id,
             "before_container_id": &item.container_id,
+            "before_binding_policy": item.binding_policy,
+            "before_version": item.version,
         })];
 
         // Transfer item ownership and unlock.
@@ -357,6 +467,10 @@ impl MemoryEngine {
                 "seller_payout_legs": seller_payout_legs,
                 "deposit_refunded": deposit_refunded,
                 "payout_held": payout_held,
+                "payout_hold_reasons": &payout_hold_reasons,
+                "order_book_skip": order_book_skip,
+                "min_active_market_price": book.lowest_unit_price,
+                "cheaper_active_count": book.cheaper_listings,
                 "delivered_item": item_event_snapshot(&delivered, buyer_subj),
                 "item_moves": item_moves,
             })),
@@ -403,6 +517,7 @@ impl MemoryEngine {
             tax_burned,
             deposit_refunded,
             payout_held,
+            payout_hold_reasons,
         })
     }
 }
@@ -415,7 +530,16 @@ impl MemoryPlayerOps<'_> {
         request: &CraftRequest,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CraftResult> {
-        request.validate()?;
+        self.craft_inner(request, None, idempotency_key)
+    }
+
+    fn craft_inner(
+        &mut self,
+        request: &CraftRequest,
+        expected_versions: Option<&BTreeMap<InstanceId, i64>>,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<CraftResult> {
+        request.validate_output_metadata()?;
         let now = self.engine.clock.now();
         let corr = self.engine.new_correlation_id(now);
         let req_hash = canonical_request_hash("craft", request)?;
@@ -426,7 +550,9 @@ impl MemoryPlayerOps<'_> {
         )? {
             return Ok(cached);
         }
+        request.validate()?;
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<CraftResult> {
             let breakers = self.engine.realm_breakers(&request.realm_id);
             breakers.ensure_account_not_quarantined(&request.account_id)?;
@@ -453,6 +579,25 @@ impl MemoryPlayerOps<'_> {
                             "catalyst `{}` cannot also be consumed as an input",
                             cat.instance_id
                         ),
+                    });
+                }
+            }
+
+            for (&iid, &expected) in expected_versions.into_iter().flatten() {
+                let item = self
+                    .engine
+                    .items
+                    .get(&iid)
+                    .filter(|i| i.realm_id == request.realm_id)
+                    .ok_or_else(|| EconomyError::NotFound {
+                        entity_type: "item".to_string(),
+                        entity_id: iid.to_string(),
+                    })?;
+                if item.version != expected {
+                    return Err(EconomyError::StaleVersion {
+                        entity_id: iid.to_string(),
+                        expected,
+                        actual: item.version,
                     });
                 }
             }
@@ -594,6 +739,7 @@ impl MemoryPlayerOps<'_> {
             // All validations succeeded — apply mutations atomically!
             let tx_id = self.engine.new_tx_id(now);
             let mut all_postings = Vec::new();
+            let mut fee_postings = Vec::with_capacity(planned_fees.len());
             for (cur_id, postings) in planned_fees {
                 if let Some(sink_leg) = postings.last() {
                     self.engine.ensure_currency_account(
@@ -609,10 +755,15 @@ impl MemoryPlayerOps<'_> {
                 }
                 self.engine
                     .apply_postings(&request.realm_id, &cur_id, &postings)?;
-                all_postings.extend(postings);
+                all_postings.extend(postings.iter().cloned());
+                fee_postings.push(CraftFeePostings {
+                    currency_id: cur_id,
+                    postings,
+                });
             }
 
             let mut entity_refs = vec![EntityRef::new(EntityType::Account, owner_str.clone())];
+            let mut consumed_items = Vec::with_capacity(consumption_plans.len());
             for plan in &consumption_plans {
                 entity_refs.push(EntityRef::new(
                     EntityType::Item,
@@ -621,6 +772,11 @@ impl MemoryPlayerOps<'_> {
                 if let Some(orig) = self.engine.items.get(&plan.instance_id).cloned() {
                     self.engine
                         .emit_lazy_unlock_if_expired(&orig, subj, tx_id, corr, now);
+                    consumed_items.push(CraftConsumedItem {
+                        item: ItemSnapshot::new(&orig, subj),
+                        consumed_quantity: plan.consume_qty,
+                        remaining_quantity: plan.remaining_qty,
+                    });
                     if plan.remaining_qty == 0 {
                         self.engine.items.remove(&plan.instance_id);
                     } else if let Some(stored) = self.engine.items.get_mut(&plan.instance_id) {
@@ -652,10 +808,22 @@ impl MemoryPlayerOps<'_> {
                 minted_outputs.push(item);
             }
 
-            let output_snaps: Vec<Value> = minted_outputs
-                .iter()
-                .map(|it| item_event_snapshot(it, subj))
-                .collect();
+            let snapshot = CraftEventSnapshot {
+                recipe_id: request.recipe_id.clone(),
+                rng_seed: request.rng_seed.clone(),
+                consumed: consumption_plans.clone(),
+                minted_outputs: minted_outputs
+                    .iter()
+                    .map(|item| ItemSnapshot::new(item, subj))
+                    .collect(),
+                currency_postings: all_postings.clone(),
+                consumed_items: Some(consumed_items),
+                currency_fees: Some(fee_postings),
+            };
+            let state_after =
+                serde_json::to_value(&snapshot).map_err(|e| EconomyError::Internal {
+                    message: format!("failed to encode craft event: {e}"),
+                })?;
             self.engine.record_event(
                 &request.realm_id,
                 tx_id,
@@ -668,13 +836,7 @@ impl MemoryPlayerOps<'_> {
                 EventType::ItemCrafted,
                 Some(request.recipe_id.clone()),
                 None,
-                Some(json!({
-                    "recipe_id": &request.recipe_id,
-                    "rng_seed": &request.rng_seed,
-                    "consumed": &consumption_plans,
-                    "minted_outputs": output_snaps,
-                    "currency_postings": &all_postings,
-                })),
+                Some(state_after),
                 entity_refs,
                 now,
             );
@@ -689,32 +851,23 @@ impl MemoryPlayerOps<'_> {
             })
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine.store_idempotency(
-                    &request.realm_id,
-                    idempotency_key,
-                    req_hash,
-                    &val,
-                    now,
-                )?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    &request.realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(&request.account_id),
-                    Some(EntityType::Account),
-                    Some(request.account_id.to_string()),
-                    "craft",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, &request.realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                &request.realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(&request.account_id),
+                Some(EntityType::Account),
+                Some(request.account_id.to_string()),
+                "craft",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Creates a lock-free optimistic [`PreparedCraftToken`] for Python/JS pre-commit validation.
@@ -750,13 +903,16 @@ impl MemoryPlayerOps<'_> {
             item.ensure_unlocked(now)?;
             versions.insert(cat.instance_id, item.version);
         }
-        Ok(PreparedCraftToken {
+        let mut token = PreparedCraftToken {
             token_id: self.engine.new_prepared_token_id(now),
             request,
             item_versions: versions,
             issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+            expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+            signature: String::new(),
+        };
+        self.engine.signer.sign(&mut token)?;
+        Ok(token)
     }
 
     /// Re-verifies every item version in `token` and atomically executes the craft.
@@ -765,6 +921,8 @@ impl MemoryPlayerOps<'_> {
         token: &PreparedCraftToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CraftResult> {
+        token.request.validate_output_metadata()?;
+        self.engine.signer.verify(token)?;
         let req_hash = canonical_request_hash("craft", &token.request)?;
         if let Some(cached) = self.engine.check_idempotency::<CraftResult>(
             &token.request.realm_id,
@@ -775,25 +933,9 @@ impl MemoryPlayerOps<'_> {
         }
         let now = self.engine.clock.now();
         token.ensure_valid_at(now)?;
-        for (&iid, &expected) in &token.item_versions {
-            let item = self
-                .engine
-                .items
-                .get(&iid)
-                .filter(|i| i.realm_id == token.request.realm_id)
-                .ok_or_else(|| EconomyError::NotFound {
-                    entity_type: "item".to_string(),
-                    entity_id: iid.to_string(),
-                })?;
-            if item.version != expected {
-                return Err(EconomyError::StaleVersion {
-                    entity_id: iid.to_string(),
-                    expected,
-                    actual: item.version,
-                });
-            }
-        }
-        self.craft(&token.request, idempotency_key)
+        self.once_per_token(token.token_id, token.expires_at, |this| {
+            this.craft_inner(&token.request, Some(&token.item_versions), idempotency_key)
+        })
     }
 
     /// Posts an item to the escrow-backed auction house, locking the item and escrowing any deposit.
@@ -813,8 +955,10 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<AuctionListing> {
-            let bucket_tag = request.validate(now)?;
+            let bucket_tag =
+                request.validate_with_max_duration(now, self.engine.config.max_auction_duration)?;
             let breakers = self.engine.realm_breakers(&request.realm_id);
             breakers.ensure_auctions_open()?;
             breakers.ensure_account_not_quarantined(&request.seller_account_id)?;
@@ -855,8 +999,7 @@ impl MemoryPlayerOps<'_> {
                 .engine
                 .template_rules
                 .get(&(request.realm_id.clone(), item.template_id.clone()));
-            let dummy_buyer = AccountId::new("__auction_market__")?;
-            validate_transfer_binding(&item, &dummy_buyer, None, rule)?;
+            validate_leaves_account(&item, rule)?;
 
             let seller_subj =
                 self.engine
@@ -881,13 +1024,14 @@ impl MemoryPlayerOps<'_> {
                     })
                     .cloned()
                     .collect();
-                let planned = plan_spend_split(
+                let planned = plan_spend_split_outliving(
                     &seller_accts,
                     &request.seller_account_id,
                     &request.currency_id,
                     request.listing_deposit,
                     request.deposit_spend_priority,
                     now,
+                    Some(request.expires_at),
                 )?;
                 let dep_key = escrow_auction_deposit_account_key(
                     &request.realm_id,
@@ -970,6 +1114,7 @@ impl MemoryPlayerOps<'_> {
                 created_at: now,
                 expires_at: request.expires_at,
                 closed_at: None,
+                escrow_due_at: None,
             };
 
             self.engine.auctions.insert(listing_id, listing.clone());
@@ -996,32 +1141,23 @@ impl MemoryPlayerOps<'_> {
             Ok(listing)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine.store_idempotency(
-                    &request.realm_id,
-                    idempotency_key,
-                    req_hash,
-                    &val,
-                    now,
-                )?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    &request.realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(&request.seller_account_id),
-                    Some(EntityType::Item),
-                    Some(request.instance_id.to_string()),
-                    "create_auction",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, &request.realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                &request.realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(&request.seller_account_id),
+                Some(EntityType::Item),
+                Some(request.instance_id.to_string()),
+                "create_auction",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Places a bid on an active auction listing, atomically escrowing the new bid,
@@ -1056,6 +1192,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<AuctionBidResult> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_auctions_open()?;
@@ -1116,11 +1253,19 @@ impl MemoryPlayerOps<'_> {
             // Simulate refunding previous bidder first so self-outbidding sees refunded balance cleanly.
             let prev_bid_amt = listing.highest_bid.unwrap_or(0);
             let prev_legs = listing.bid_escrow_legs.clone();
+            let mut refund = self.engine.redirect_refunds(
+                (prev_legs.iter())
+                    .map(|leg| CurrencyPosting {
+                        account_key: leg.source_account_key.clone(),
+                        delta: leg.amount,
+                    })
+                    .collect(),
+            );
             let mut refund_credit_map: BTreeMap<String, i64> = BTreeMap::new();
-            for leg in &prev_legs {
+            for credit in &refund {
                 *refund_credit_map
-                    .entry(leg.source_account_key.clone())
-                    .or_insert(0) += leg.amount;
+                    .entry(credit.account_key.clone())
+                    .or_insert(0) += credit.delta;
             }
 
             let bidder_accts: Vec<CurrencyAccount> = self
@@ -1142,13 +1287,14 @@ impl MemoryPlayerOps<'_> {
                 })
                 .collect();
 
-            let planned = plan_spend_split(
+            let planned = plan_spend_split_outliving(
                 &bidder_accts,
                 bidder_account,
                 &listing.currency_id,
                 bid_amount,
                 priority,
                 now,
+                Some(listing.bid_money_must_outlive(now)),
             )?;
 
             let mut postings = Vec::new();
@@ -1157,12 +1303,7 @@ impl MemoryPlayerOps<'_> {
                     account_key: bid_key.clone(),
                     delta: -prev_bid_amt,
                 });
-                for leg in &prev_legs {
-                    postings.push(CurrencyPosting {
-                        account_key: leg.source_account_key.clone(),
-                        delta: leg.amount,
-                    });
-                }
+                postings.append(&mut refund);
             }
 
             let mut new_legs = Vec::with_capacity(planned.len());
@@ -1276,27 +1417,23 @@ impl MemoryPlayerOps<'_> {
             })
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(bidder_account),
-                    Some(EntityType::Listing),
-                    Some(listing_id.to_string()),
-                    "place_bid",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(bidder_account),
+                Some(EntityType::Listing),
+                Some(listing_id.to_string()),
+                "place_bid",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Instantly buys out an active listing at `buyout_price`, refunding any active bidder,
@@ -1310,6 +1447,30 @@ impl MemoryPlayerOps<'_> {
         buyer_character: Option<CharacterId>,
         receive_container: ContainerId,
         priority: SpendPriority,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<AuctionSettlementResult> {
+        self.buyout_inner(
+            realm_id,
+            listing_id,
+            buyer_account,
+            buyer_character,
+            receive_container,
+            priority,
+            None,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buyout_inner(
+        &mut self,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+        buyer_account: &AccountId,
+        buyer_character: Option<CharacterId>,
+        receive_container: ContainerId,
+        priority: SpendPriority,
+        prepared: Option<&PreparedAuctionBuyoutToken>,
         idempotency_key: &IdempotencyKey,
     ) -> Result<AuctionSettlementResult> {
         let now = self.engine.clock.now();
@@ -1329,6 +1490,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<AuctionSettlementResult> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_auctions_open()?;
@@ -1344,7 +1506,11 @@ impl MemoryPlayerOps<'_> {
                     entity_type: "listing".to_string(),
                     entity_id: listing_id.to_string(),
                 })?;
-            listing.ensure_active_and_live(now, "buyout_auction")?;
+            let action = match prepared {
+                Some(_) => "commit_prepared_auction_buyout",
+                None => "buyout_auction",
+            };
+            listing.ensure_active_and_live(now, action)?;
             breakers.ensure_template_not_frozen(&listing.template_id)?;
 
             if &listing.seller_account_id == buyer_account {
@@ -1353,12 +1519,37 @@ impl MemoryPlayerOps<'_> {
                     reason: "seller cannot buy out their own listing".to_string(),
                 });
             }
-            let buyout_price = listing
-                .buyout_price
-                .ok_or_else(|| EconomyError::InvalidInput {
-                    field: "buyout_price".to_string(),
-                    reason: "listing does not allow instant buyout".to_string(),
+            if let Some(token) = prepared
+                && listing.version != token.expected_listing_version
+            {
+                return Err(EconomyError::StaleVersion {
+                    entity_id: listing_id.to_string(),
+                    expected: token.expected_listing_version,
+                    actual: listing.version,
+                });
+            }
+            let buyout_price = listing.buyout_price_against_standing_bid()?;
+            if let Some(token) = prepared {
+                if buyout_price != token.expected_buyout_price {
+                    return Err(EconomyError::InvalidInput {
+                        field: "token".to_string(),
+                        reason: "buyout price changed since the token was prepared".to_string(),
+                    });
+                }
+                let item = self.engine.items.get(&listing.instance_id).ok_or_else(|| {
+                    EconomyError::NotFound {
+                        entity_type: "item".to_string(),
+                        entity_id: listing.instance_id.to_string(),
+                    }
                 })?;
+                if item.version != token.expected_item_version {
+                    return Err(EconomyError::StaleVersion {
+                        entity_id: item.instance_id.to_string(),
+                        expected: token.expected_item_version,
+                        actual: item.version,
+                    });
+                }
+            }
 
             // Refund any existing highest bidder first (atomically inside this op).
             let tx_id = self.engine.new_tx_id(now);
@@ -1376,6 +1567,7 @@ impl MemoryPlayerOps<'_> {
                         delta: leg.amount,
                     });
                 }
+                let refund_postings = self.engine.redirect_refunds(refund_postings);
                 self.engine
                     .apply_postings(realm_id, &listing.currency_id, &refund_postings)?;
                 if let Some(prev_acc) = &listing.highest_bidder_account_id {
@@ -1457,27 +1649,23 @@ impl MemoryPlayerOps<'_> {
             )
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(buyer_account),
-                    Some(EntityType::Listing),
-                    Some(listing_id.to_string()),
-                    "buyout_auction",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(buyer_account),
+                Some(EntityType::Listing),
+                Some(listing_id.to_string()),
+                "buyout_auction",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Creates a lock-free optimistic [`PreparedAuctionBuyoutToken`] for cross-FFI validation.
@@ -1510,13 +1698,7 @@ impl MemoryPlayerOps<'_> {
                 reason: "seller cannot buy out their own listing".to_string(),
             });
         }
-        let expected_buyout_price =
-            listing
-                .buyout_price
-                .ok_or_else(|| EconomyError::InvalidInput {
-                    field: "buyout_price".to_string(),
-                    reason: "listing does not allow instant buyout".to_string(),
-                })?;
+        let expected_buyout_price = listing.buyout_price_against_standing_bid()?;
         let item =
             self.engine
                 .items
@@ -1527,7 +1709,7 @@ impl MemoryPlayerOps<'_> {
                 })?;
         let listing_version = listing.version;
         let item_version = item.version;
-        Ok(PreparedAuctionBuyoutToken {
+        let mut token = PreparedAuctionBuyoutToken {
             token_id: self.engine.new_prepared_token_id(now),
             realm_id: realm_id.clone(),
             listing_id,
@@ -1538,8 +1720,11 @@ impl MemoryPlayerOps<'_> {
             buyer_character_id,
             receive_container,
             issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+            expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+            signature: String::new(),
+        };
+        self.engine.signer.sign(&mut token)?;
+        Ok(token)
     }
 
     /// Re-verifies listing & item versions in `token` and executes instant buyout atomically.
@@ -1549,6 +1734,7 @@ impl MemoryPlayerOps<'_> {
         priority: SpendPriority,
         idempotency_key: &IdempotencyKey,
     ) -> Result<AuctionSettlementResult> {
+        self.engine.signer.verify(token)?;
         let req_hash = canonical_request_hash(
             "buyout_auction",
             &json!({
@@ -1565,46 +1751,18 @@ impl MemoryPlayerOps<'_> {
         }
         let now = self.engine.clock.now();
         token.ensure_valid_at(now)?;
-        let listing = self
-            .engine
-            .auctions
-            .get(&token.listing_id)
-            .filter(|l| l.realm_id == token.realm_id)
-            .ok_or_else(|| EconomyError::NotFound {
-                entity_type: "listing".to_string(),
-                entity_id: token.listing_id.to_string(),
-            })?;
-        if listing.version != token.expected_listing_version {
-            return Err(EconomyError::StaleVersion {
-                entity_id: token.listing_id.to_string(),
-                expected: token.expected_listing_version,
-                actual: listing.version,
-            });
-        }
-        let item =
-            self.engine
-                .items
-                .get(&listing.instance_id)
-                .ok_or_else(|| EconomyError::NotFound {
-                    entity_type: "item".to_string(),
-                    entity_id: listing.instance_id.to_string(),
-                })?;
-        if item.version != token.expected_item_version {
-            return Err(EconomyError::StaleVersion {
-                entity_id: item.instance_id.to_string(),
-                expected: token.expected_item_version,
-                actual: item.version,
-            });
-        }
-        self.buyout_auction(
-            &token.realm_id,
-            token.listing_id,
-            &token.buyer_account_id,
-            token.buyer_character_id.clone(),
-            token.receive_container.clone(),
-            priority,
-            idempotency_key,
-        )
+        self.once_per_token(token.token_id, token.expires_at, |this| {
+            this.buyout_inner(
+                &token.realm_id,
+                token.listing_id,
+                &token.buyer_account_id,
+                token.buyer_character_id.clone(),
+                token.receive_container.clone(),
+                priority,
+                Some(token),
+                idempotency_key,
+            )
+        })
     }
 
     /// Cancels an active auction listing with zero bids, unlocking the item and forfeiting any deposit.
@@ -1628,6 +1786,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<AuctionListing> {
             let mut listing = self
                 .engine
@@ -1725,33 +1884,32 @@ impl MemoryPlayerOps<'_> {
             Ok(listing)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(seller_account),
-                    Some(EntityType::Listing),
-                    Some(listing_id.to_string()),
-                    "cancel_auction",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(seller_account),
+                Some(EntityType::Listing),
+                Some(listing_id.to_string()),
+                "cancel_auction",
+                err,
+                now,
+            );
         }
+        res
     }
 
-    /// CQRS search query over active, non-expired auction listings.
+    /// CQRS search query over active, non-expired auction listings, in
+    /// [`AuctionSearchCursor`](crate::auction::AuctionSearchCursor) order.
     pub fn search_auctions(&self, filter: &AuctionSearchFilter) -> Vec<AuctionSearchRow> {
         let now = self.engine.clock.now();
-        let cap = filter.limit.clamp(1, 200);
+        if filter.validate().is_err() {
+            return Vec::new();
+        }
         let mut rows: Vec<AuctionSearchRow> = self
             .engine
             .auctions
@@ -1793,14 +1951,20 @@ impl MemoryPlayerOps<'_> {
                 metadata: l.metadata.clone(),
             })
             .collect();
-        rows.sort_by_key(|r| (r.current_price, r.expires_at, r.listing_id));
-        rows.truncate(cap);
+        if let Some(after) = filter.after {
+            rows.retain(|r| r.cursor() > after);
+        }
+        rows.sort_by_key(AuctionSearchRow::cursor);
+        rows.truncate(filter.effective_limit());
         rows
     }
 }
 
 impl MemoryAdminOps<'_> {
     /// Grants currency linked to an external IAP `provider_tx_id` (enabling chargeback clawbacks).
+    ///
+    /// Each provider transaction is granted once: another idempotency key for the same
+    /// `provider_tx_id` fails with `IdempotencyConflict`.
     #[allow(clippy::too_many_arguments)]
     pub fn grant_currency_with_provider(
         &mut self,
@@ -1815,37 +1979,27 @@ impl MemoryAdminOps<'_> {
         amount: i64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CurrencyTransferResult> {
-        let now = self.engine.clock.now();
-        let res = self.grant_currency(
+        let req_hash = canonical_request_hash(
+            "admin_grant_currency_with_provider",
+            &json!({
+                "realm_id": realm_id, "provider_tx_id": &provider_tx_id, "account_id": account_id,
+                "character_id": &character_id, "currency_id": currency_id, "bucket": bucket,
+                "expires_at": expires_at, "amount": amount
+            }),
+        )?;
+        self.grant_currency_inner(
             ctx,
             realm_id,
+            Some(&provider_tx_id),
             account_id,
-            character_id.clone(),
+            character_id,
             currency_id,
             bucket,
             expires_at,
             amount,
             idempotency_key,
-        )?;
-        let subj = self.engine.ensure_subject(realm_id, account_id, now);
-        self.engine
-            .iap_grants
-            .entry((realm_id.clone(), provider_tx_id.clone()))
-            .or_insert(IapGrantRecord {
-                provider_tx_id,
-                realm_id: realm_id.clone(),
-                tx_id: res.tx_id,
-                subject_id: subj,
-                account_id: Some(account_id.clone()),
-                character_id,
-                currency_id: currency_id.clone(),
-                bucket,
-                expires_at,
-                amount,
-                granted_at: now,
-                clawed_back_at: None,
-            });
-        Ok(res)
+            req_hash,
+        )
     }
 
     /// Claws back an external IAP grant by `provider_tx_id`, allowing negative debt if spent
@@ -1891,121 +2045,126 @@ impl MemoryAdminOps<'_> {
             });
         }
 
-        let owner_str = grant.subject_id.to_string();
-        let owner_id = AccountId::new(owner_str.clone())?;
-        let player_key = player_currency_account_key(
-            realm_id,
-            &owner_str,
-            grant.character_id.as_ref(),
-            &grant.currency_id,
-            grant.bucket,
-            grant.expires_at,
-        );
-        self.engine.ensure_currency_account(
-            player_key.clone(),
-            realm_id,
-            &owner_id,
-            grant.character_id.clone(),
-            &grant.currency_id,
-            grant.bucket,
-            grant.expires_at,
-            true,
-        );
-        if let Some(acct) = self.engine.currency_accounts.get_mut(&player_key) {
-            acct.allow_negative = true;
-        }
+        let sp = self.engine.begin();
+        let res = (|| -> Result<ChargebackResult> {
+            let owner_str = grant.subject_id.to_string();
+            let owner_id = AccountId::new(owner_str.clone())?;
+            let player_key = player_currency_account_key(
+                realm_id,
+                &owner_str,
+                grant.character_id.as_ref(),
+                &grant.currency_id,
+                grant.bucket,
+                grant.expires_at,
+            );
+            self.engine.ensure_currency_account(
+                player_key.clone(),
+                realm_id,
+                &owner_id,
+                grant.character_id.clone(),
+                &grant.currency_id,
+                grant.bucket,
+                grant.expires_at,
+                true,
+            );
+            if let Some(acct) = self.engine.currency_accounts.get_mut(&player_key) {
+                acct.allow_negative = true;
+            }
 
-        let sink_key = system_sink_stripe(
-            realm_id,
-            "chargeback",
-            &grant.currency_id,
-            self.engine.next_seq(),
-        );
-        let system_owner = AccountId::new("system")?;
-        self.engine.ensure_currency_account(
-            sink_key.clone(),
-            realm_id,
-            &system_owner,
-            None,
-            &grant.currency_id,
-            CurrencyBucket::Free,
-            None,
-            true,
-        );
+            let sink_key = system_sink_stripe(
+                realm_id,
+                "chargeback",
+                &grant.currency_id,
+                self.engine.next_seq(),
+            );
+            let system_owner = AccountId::new("system")?;
+            self.engine.ensure_currency_account(
+                sink_key.clone(),
+                realm_id,
+                &system_owner,
+                None,
+                &grant.currency_id,
+                CurrencyBucket::Free,
+                None,
+                true,
+            );
 
-        let postings = vec![
-            CurrencyPosting {
-                account_key: player_key.clone(),
-                delta: -grant.amount,
-            },
-            CurrencyPosting {
+            let mut buckets = self.engine.promo_buckets([player_key.as_str()]);
+            let mut postings = buckets.collect(&player_key, grant.amount, now);
+            self.engine.remember_origins(buckets.take_replaced());
+            postings.push(CurrencyPosting {
                 account_key: sink_key,
                 delta: grant.amount,
-            },
-        ];
+            });
+            self.engine
+                .apply_postings(realm_id, &grant.currency_id, &postings)?;
+            let resulting_balance = self
+                .engine
+                .currency_accounts
+                .get(&player_key)
+                .map_or(0, |a| a.balance);
+
+            if let Some(stored) = self
+                .engine
+                .iap_grants
+                .get_mut(&(realm_id.clone(), provider_tx_id.clone()))
+            {
+                stored.clawed_back_at = Some(now);
+            }
+
+            let mut quarantined = false;
+            if auto_quarantine && let Some(ext_acc) = &grant.account_id {
+                self.set_account_quarantine(ctx, realm_id, ext_acc, true);
+                quarantined = true;
+            }
+
+            let tx_id = self.engine.new_tx_id(now);
+            self.engine.record_event(
+                realm_id,
+                tx_id,
+                corr,
+                None,
+                Some(idempotency_key),
+                Some(ctx.operator_id.to_string()),
+                None,
+                EventSource::GmCli,
+                EventType::ChargebackClawback,
+                Some(ctx.reason.clone()),
+                None,
+                Some(json!({
+                    "provider_tx_id": provider_tx_id,
+                    "subject_id": grant.subject_id,
+                    "currency_id": &grant.currency_id,
+                    "clawed_back_amount": grant.amount,
+                    "resulting_balance": resulting_balance,
+                    "account_quarantined": quarantined,
+                    "postings": &postings,
+                })),
+                vec![EntityRef::new(EntityType::Account, owner_str)],
+                now,
+            );
+
+            Ok(ChargebackResult {
+                provider_tx_id: provider_tx_id.clone(),
+                tx_id,
+                subject_id: grant.subject_id,
+                currency_id: grant.currency_id,
+                clawed_back_amount: grant.amount,
+                resulting_balance,
+                account_quarantined: quarantined,
+                postings,
+            })
+        })();
         self.engine
-            .apply_postings(realm_id, &grant.currency_id, &postings)?;
-        let resulting_balance = self
-            .engine
-            .currency_accounts
-            .get(&player_key)
-            .map_or(0, |a| a.balance);
-
-        if let Some(stored) = self
-            .engine
-            .iap_grants
-            .get_mut(&(realm_id.clone(), provider_tx_id.clone()))
-        {
-            stored.clawed_back_at = Some(now);
-        }
-
-        let mut quarantined = false;
-        if auto_quarantine && let Some(ext_acc) = &grant.account_id {
-            self.set_account_quarantine(ctx, realm_id, ext_acc, true);
-            quarantined = true;
-        }
-
-        let tx_id = self.engine.new_tx_id(now);
-        self.engine.record_event(
-            realm_id,
-            tx_id,
-            corr,
-            None,
-            Some(idempotency_key),
-            Some(ctx.operator_id.to_string()),
-            None,
-            EventSource::GmCli,
-            EventType::ChargebackClawback,
-            Some(ctx.reason.clone()),
-            None,
-            Some(json!({
-                "provider_tx_id": provider_tx_id,
-                "subject_id": grant.subject_id,
-                "currency_id": &grant.currency_id,
-                "clawed_back_amount": grant.amount,
-                "resulting_balance": resulting_balance,
-                "account_quarantined": quarantined,
-            })),
-            vec![EntityRef::new(EntityType::Account, owner_str)],
-            now,
-        );
-
-        let result = ChargebackResult {
-            provider_tx_id: provider_tx_id.clone(),
-            tx_id,
-            subject_id: grant.subject_id,
-            currency_id: grant.currency_id,
-            clawed_back_amount: grant.amount,
-            resulting_balance,
-            account_quarantined: quarantined,
-        };
-        self.engine
-            .store_idempotency(realm_id, idempotency_key, req_hash, &result, now)?;
-        Ok(result)
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now)
     }
 
     /// Executes a 3-mode LiveOps rollback (`DryRun`, `Strict`, or `Compensating`) of `target_tx_id`
     /// without mutating append-only ledger or event rows.
+    ///
+    /// Only transactions whose events are all classified as reversible or companion by
+    /// [`EventType::rollback_support`] can be rolled back, and each only once. `DryRun` reports
+    /// every obstacle instead of failing. A rolled-back provider grant counts as clawed back.
     pub fn rollback_tx(
         &mut self,
         ctx: &AdminContext,
@@ -2029,385 +2188,546 @@ impl MemoryAdminOps<'_> {
         {
             return Ok(cached);
         }
+        let assessment = self.engine.assess_rollback(realm_id, target_tx_id, now)?;
+        if mode == RollbackMode::DryRun {
+            return Ok(assessment.into_report(target_tx_id, mode));
+        }
 
-        let tx_events: Vec<_> = self
-            .engine
+        let sp = self.engine.begin();
+        let res = self.engine.execute_rollback(
+            ctx,
+            realm_id,
+            target_tx_id,
+            mode,
+            idempotency_key,
+            assessment,
+            corr,
+            now,
+        );
+        self.engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now)
+    }
+
+    /// Sets the release time of a listing's seller payout to exactly `hold_until`, earlier or
+    /// later than before. A time in the past releases a held payout at the next sweep.
+    ///
+    /// Fails with `InvalidAuctionState` once the payout was paid out or the listing closed
+    /// without a sale, since a hold could no longer take effect.
+    pub fn set_auction_payout_hold(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+        hold_until: DateTime<Utc>,
+    ) -> Result<AuctionListing> {
+        self.change_payout_hold(ctx, realm_id, listing_id, hold_until, EventSource::GmCli)
+    }
+
+    /// Holds a listing's seller payout until at least `hold_until`, never shortening a hold.
+    ///
+    /// For automated risk mitigation, so a rule cannot undo a longer hold set by an operator.
+    /// Fails under the same conditions as [`Self::set_auction_payout_hold`].
+    pub fn extend_auction_payout_hold(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+        hold_until: DateTime<Utc>,
+    ) -> Result<AuctionListing> {
+        let listing = self.engine.realm_listing(realm_id, listing_id)?;
+        listing.ensure_payout_holdable("extend_payout_hold")?;
+        if listing.payout_hold_until.is_some_and(|t| t >= hold_until) {
+            return Ok(listing);
+        }
+        self.change_payout_hold(
+            ctx,
+            realm_id,
+            listing_id,
+            hold_until,
+            EventSource::RiskEngine,
+        )
+    }
+
+    fn change_payout_hold(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+        hold_until: DateTime<Utc>,
+        source: EventSource,
+    ) -> Result<AuctionListing> {
+        let now = self.engine.clock.now();
+        let mut listing = self.engine.realm_listing(realm_id, listing_id)?;
+        listing.ensure_payout_holdable("set_payout_hold")?;
+        listing.payout_hold_until = Some(hold_until);
+        listing.version += 1;
+        self.engine.auctions.insert(listing_id, listing.clone());
+        let tx_id = self.engine.new_tx_id(now);
+        let corr = self.engine.new_correlation_id(now);
+        self.engine.record_event(
+            realm_id,
+            tx_id,
+            corr,
+            None,
+            None,
+            Some(ctx.operator_id.to_string()),
+            None,
+            source,
+            EventType::AuctionPayoutHeld,
+            Some(ctx.reason.clone()),
+            None,
+            Some(json!({ "listing_id": listing_id, "payout_hold_until": hold_until })),
+            vec![EntityRef::new(EntityType::Listing, listing_id.to_string())],
+            now,
+        );
+        Ok(listing)
+    }
+}
+
+/// Everything known about a rollback before any mutation.
+struct RollbackAssessment {
+    /// Items to give back, with the external account of their previous owner.
+    returns: Vec<(RollbackItemReturn, AccountId)>,
+    /// Minted or crafted items to destroy.
+    removals: Vec<InstanceId>,
+    /// Craft inputs to give back, with the external account of their owner.
+    restores: Vec<(CraftConsumedItem, AccountId, CraftInputRestore)>,
+    /// Items that cannot be given back and are marked for review by `Compensating` mode.
+    taints: Vec<InstanceId>,
+    /// Held payouts that the reversal empties.
+    held_listings: Vec<ListingId>,
+    /// Provider grants reversed by this rollback.
+    provider_grants: Vec<(RealmId, ProviderTxId)>,
+    /// First provider grant that a chargeback already took back.
+    already_clawed_back: Option<ProviderTxId>,
+    legs: Vec<RollbackLeg>,
+    /// What the legs took instead of money that may still come back.
+    replaced: Vec<(String, String)>,
+    warnings: Vec<String>,
+    balances: RollbackBalanceCheck,
+    items: Vec<RollbackItemAssessment>,
+    /// Reasons blocking `Strict` only.
+    soft: Vec<String>,
+    /// Reasons blocking every mode.
+    hard: Vec<String>,
+}
+
+impl RollbackAssessment {
+    fn into_report(self, target_tx_id: TxId, mode: RollbackMode) -> RollbackReport {
+        RollbackReport {
+            target_tx_id,
+            rollback_tx_id: None,
+            mode,
+            executed: false,
+            items: self.items,
+            currency_reversals: self.balances.deltas,
+            tainted_items: Vec::new(),
+            blocking_reasons: self.hard.iter().chain(&self.soft).cloned().collect(),
+            warnings: self.warnings,
+            hard_blocking_reasons: self.hard,
+            removed_items: Vec::new(),
+            restored_items: Vec::new(),
+        }
+    }
+}
+
+impl MemoryEngine {
+    fn realm_listing(&self, realm_id: &RealmId, listing_id: ListingId) -> Result<AuctionListing> {
+        self.auctions
+            .get(&listing_id)
+            .filter(|l| &l.realm_id == realm_id)
+            .cloned()
+            .ok_or_else(|| EconomyError::NotFound {
+                entity_type: "listing".to_string(),
+                entity_id: listing_id.to_string(),
+            })
+    }
+
+    fn external_account(&self, subject: SubjectId) -> Option<AccountId> {
+        self.subject_identities
+            .get(&subject)
+            .and_then(|identity| identity.external_account_id.clone())
+    }
+
+    fn live_item(
+        &self,
+        realm_id: &RealmId,
+        instance_id: InstanceId,
+    ) -> (Option<&ItemInstance>, Option<SubjectId>) {
+        let live = self
+            .items
+            .get(&instance_id)
+            .filter(|i| &i.realm_id == realm_id);
+        let owner = live.and_then(|i| {
+            self.subjects
+                .get(&(realm_id.clone(), i.account_id.clone()))
+                .copied()
+        });
+        (live, owner)
+    }
+
+    /// Creates the bucket `key` of a wallet as a copy of its bucket `renewed` with another expiry.
+    fn ensure_renewed_bucket(&mut self, renewed: &str, key: &str) {
+        if renewed == key {
+            return;
+        }
+        self.remember_origins(vec![(key.to_string(), renewed.to_string())]);
+        if let Some(bucket) = self.currency_accounts.get(&renewed.to_string()).cloned() {
+            self.ensure_currency_account(
+                key.to_string(),
+                &bucket.realm_id,
+                &bucket.account_id,
+                bucket.character_id,
+                &bucket.currency_id,
+                bucket.bucket,
+                account_key_expiry(key),
+                false,
+            );
+        }
+    }
+
+    fn payout_state(&self, sale: &RollbackSale) -> SalePayoutState {
+        let status = self
+            .auctions
+            .get(&sale.listing_id)
+            .map_or(PayoutStatus::Settled, |l| l.payout_status);
+        let listing_ref = EntityRef::new(EntityType::Listing, sale.listing_id.to_string());
+        let released = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| {
+                e.event_type == EventType::AuctionPayoutSettled
+                    && e.entity_refs.contains(&listing_ref)
+            })
+            .and_then(|e| e.state_after.as_ref());
+        SalePayoutState::resolve(status, released)
+    }
+
+    fn item_fates(
+        &self,
+        realm_id: &RealmId,
+        target_tx_id: TxId,
+        plan: &RollbackPlan,
+    ) -> BTreeMap<InstanceId, ItemFate> {
+        let refs: BTreeMap<EntityRef, InstanceId> = (plan.item_ids().into_iter())
+            .map(|id| (EntityRef::new(EntityType::Item, id.to_string()), id))
+            .collect();
+        let target = self.events.iter().rposition(|e| e.tx_id == target_tx_id);
+        let others = self.events.iter().enumerate().filter(|(_, e)| {
+            &e.realm_id == realm_id && e.tx_id != target_tx_id && e.event_type.is_item_history()
+        });
+        let history: Vec<_> = others
+            .flat_map(|(at, e)| {
+                let touched = e.entity_refs.iter().filter_map(|r| refs.get(r));
+                touched.map(move |id| ItemHistoryEvent {
+                    instance_id: *id,
+                    tx_id: e.tx_id,
+                    event: e.into(),
+                    recorded_later: Some(at) > target,
+                })
+            })
+            .collect();
+        plan.item_fates(&history)
+    }
+
+    fn assess_rollback(
+        &self,
+        realm_id: &RealmId,
+        target_tx_id: TxId,
+        now: DateTime<Utc>,
+    ) -> Result<RollbackAssessment> {
+        let events: Vec<_> = self
             .events
             .iter()
             .filter(|e| &e.realm_id == realm_id && e.tx_id == target_tx_id)
-            .cloned()
             .collect();
-        if tx_events.is_empty() {
+        if events.is_empty() {
             return Err(EconomyError::NotFound {
                 entity_type: "tx".to_string(),
                 entity_id: target_tx_id.to_string(),
             });
         }
-
-        // Prevent double-rollback across different idempotency keys.
-        let target_str = target_tx_id.to_string();
-        let already_rolled_back = self.engine.events.iter().any(|e| {
-            &e.realm_id == realm_id
-                && e.event_type == EventType::RollbackExecuted
-                && e.state_after
-                    .as_ref()
-                    .and_then(|v| v.get("target_tx_id"))
-                    .and_then(Value::as_str)
-                    == Some(target_str.as_str())
-        });
-        if already_rolled_back {
-            return Err(EconomyError::RollbackBlocked {
-                tx_id: target_tx_id,
-                reason: "transaction was already rolled back".to_string(),
-            });
+        let plan = RollbackPlan::build(events.into_iter().map(Into::into), &[]);
+        let fates = self.item_fates(realm_id, target_tx_id, &plan);
+        let fate = |id: &InstanceId| fates.get(id).copied().unwrap_or_default();
+        let mut out = RollbackAssessment {
+            returns: Vec::new(),
+            removals: Vec::new(),
+            restores: Vec::new(),
+            taints: Vec::new(),
+            held_listings: Vec::new(),
+            provider_grants: Vec::new(),
+            already_clawed_back: None,
+            legs: Vec::new(),
+            replaced: Vec::new(),
+            warnings: Vec::new(),
+            balances: RollbackBalanceCheck::default(),
+            items: Vec::new(),
+            soft: Vec::new(),
+            hard: plan.unsupported.clone(),
+        };
+        if self
+            .rolled_back
+            .contains_key(&(realm_id.clone(), target_tx_id))
+        {
+            out.hard
+                .push("transaction was already rolled back".to_string());
         }
-
-        struct ItemMoveMeta {
-            instance_id: InstanceId,
-            orig_subj: Option<SubjectId>,
-            expected_post_subj: Option<SubjectId>,
-            orig_qty: i64,
-            orig_char: Option<CharacterId>,
-            orig_container: ContainerId,
-        }
-        let mut item_moves: Vec<ItemMoveMeta> = Vec::new();
-        for ev in &tx_events {
-            if ev.event_type == EventType::ItemMovedContainer
-                && let (Some(before), Some(after)) = (&ev.state_before, &ev.state_after)
-                && let Some(iid_str) = before.get("instance_id").and_then(Value::as_str)
-                && let Ok(iid) = iid_str.parse::<InstanceId>()
-            {
-                item_moves.push(ItemMoveMeta {
-                    instance_id: iid,
-                    orig_subj: before
-                        .get("owner_subject_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<SubjectId>().ok()),
-                    expected_post_subj: after
-                        .get("owner_subject_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<SubjectId>().ok()),
-                    orig_qty: before.get("quantity").and_then(Value::as_i64).unwrap_or(0),
-                    orig_char: before
-                        .get("character_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| CharacterId::new(s).ok()),
-                    orig_container: before
-                        .get("container_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| ContainerId::new(s).ok())
-                        .unwrap_or_else(|| {
-                            self.engine.config.default_trade_receive_container.clone()
-                        }),
-                });
-            } else if matches!(
-                ev.event_type,
-                EventType::TradeCommitted | EventType::AuctionBuyout | EventType::AuctionExpired
-            ) && let Some(arr) = ev
-                .state_after
-                .as_ref()
-                .and_then(|a| a.get("item_moves"))
-                .and_then(Value::as_array)
-            {
-                for mv in arr {
-                    if let Some(iid_str) = mv.get("instance_id").and_then(Value::as_str)
-                        && let Ok(iid) = iid_str.parse::<InstanceId>()
-                    {
-                        item_moves.push(ItemMoveMeta {
-                            instance_id: iid,
-                            orig_subj: mv
-                                .get("before_owner_subject_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| s.parse::<SubjectId>().ok()),
-                            expected_post_subj: mv
-                                .get("after_owner_subject_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| s.parse::<SubjectId>().ok()),
-                            orig_qty: mv.get("quantity").and_then(Value::as_i64).unwrap_or(0),
-                            orig_char: mv
-                                .get("before_character_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| CharacterId::new(s).ok()),
-                            orig_container: mv
-                                .get("before_container_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| ContainerId::new(s).ok())
-                                .unwrap_or_else(|| {
-                                    self.engine.config.default_trade_receive_container.clone()
-                                }),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut item_assessments = Vec::new();
-        let mut returnable_items: Vec<(InstanceId, AccountId, Option<CharacterId>, ContainerId)> =
-            Vec::new();
-        let mut taint_candidates = Vec::new();
-        let mut blocking_reasons = Vec::new();
-
-        for m in &item_moves {
-            let iid = m.instance_id;
-            match self.engine.items.get(&iid) {
-                None => {
-                    blocking_reasons.push(format!("item {iid} was burned or merged away"));
-                    item_assessments.push(RollbackItemAssessment {
-                        instance_id: iid,
-                        original_owner_subject: m.orig_subj,
-                        current_owner_subject: None,
-                        status: RollbackItemStatus::BurnedOrMissing,
-                    });
-                }
-                Some(live) => {
-                    let live_subj = self
-                        .engine
-                        .subjects
-                        .get(&(realm_id.clone(), live.account_id.clone()))
-                        .copied();
-                    if live.active_lock_at(now).is_some() {
-                        blocking_reasons.push(format!("item {iid} is currently locked"));
-                        item_assessments.push(RollbackItemAssessment {
-                            instance_id: iid,
-                            original_owner_subject: m.orig_subj,
-                            current_owner_subject: live_subj,
-                            status: RollbackItemStatus::Locked,
-                        });
-                        taint_candidates.push(iid);
-                    } else if live_subj != m.expected_post_subj {
-                        blocking_reasons
-                            .push(format!("item {iid} moved downstream to a third party"));
-                        item_assessments.push(RollbackItemAssessment {
-                            instance_id: iid,
-                            original_owner_subject: m.orig_subj,
-                            current_owner_subject: live_subj,
-                            status: RollbackItemStatus::MovedDownstream,
-                        });
-                        taint_candidates.push(iid);
-                    } else if live.quantity != m.orig_qty {
-                        blocking_reasons
-                            .push(format!("item {iid} stack quantity changed downstream"));
-                        item_assessments.push(RollbackItemAssessment {
-                            instance_id: iid,
-                            original_owner_subject: m.orig_subj,
-                            current_owner_subject: live_subj,
-                            status: RollbackItemStatus::QuantityModified,
-                        });
-                        taint_candidates.push(iid);
-                    } else if let Some(orig_acc) = m
-                        .orig_subj
-                        .and_then(|sid| self.engine.subject_identities.get(&sid))
-                        .and_then(|id| id.external_account_id.clone())
-                    {
-                        returnable_items.push((
-                            iid,
-                            orig_acc,
-                            m.orig_char.clone(),
-                            m.orig_container.clone(),
-                        ));
-                        item_assessments.push(RollbackItemAssessment {
-                            instance_id: iid,
-                            original_owner_subject: m.orig_subj,
-                            current_owner_subject: live_subj,
-                            status: RollbackItemStatus::CleanReturnable,
-                        });
-                    } else {
-                        blocking_reasons.push(format!(
-                            "original owner for item {iid} was anonymized or missing"
-                        ));
-                        item_assessments.push(RollbackItemAssessment {
-                            instance_id: iid,
-                            original_owner_subject: m.orig_subj,
-                            current_owner_subject: live_subj,
-                            status: RollbackItemStatus::MovedDownstream,
-                        });
-                        taint_candidates.push(iid);
-                    }
-                }
-            }
-        }
-
-        // Collect currency reversals across TradeCommitted, AuctionBuyout/AuctionExpired, and CurrencyTransferred.
-        let mut raw_reversals: Vec<(CurrencyId, String, i64)> = Vec::new();
-        let mut listings_to_clear_payout: Vec<ListingId> = Vec::new();
-        let mut handled_structured_currency = false;
-
-        for ev in &tx_events {
-            if ev.event_type == EventType::TradeCommitted
-                && let Some(arr) = ev
-                    .state_after
-                    .as_ref()
-                    .and_then(|a| a.get("currency_transfers"))
-                    .and_then(Value::as_array)
-            {
-                handled_structured_currency = true;
-                for tr in arr {
-                    if let (Some(c_str), Some(from_k), Some(to_k), Some(amt)) = (
-                        tr.get("currency_id").and_then(Value::as_str),
-                        tr.get("from_account_key").and_then(Value::as_str),
-                        tr.get("to_account_key").and_then(Value::as_str),
-                        tr.get("amount").and_then(Value::as_i64),
-                    ) && amt > 0
-                        && let Ok(cur_id) = CurrencyId::new(c_str)
-                    {
-                        raw_reversals.push((cur_id.clone(), to_k.to_string(), -amt));
-                        raw_reversals.push((cur_id, from_k.to_string(), amt));
-                    }
-                }
-            } else if matches!(
-                ev.event_type,
-                EventType::AuctionBuyout | EventType::AuctionExpired
-            ) && let Some(after) = &ev.state_after
-                && let Some(c_str) = after.get("currency_id").and_then(Value::as_str)
-                && let Ok(cur_id) = CurrencyId::new(c_str)
-                && let Some(buyer_legs) = after.get("buyer_payment_legs").and_then(Value::as_array)
-            {
-                handled_structured_currency = true;
-                let lid_opt = after
-                    .get("listing")
-                    .and_then(|l| l.get("listing_id"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<ListingId>().ok());
-                for leg in buyer_legs {
-                    if let (Some(k), Some(amt)) = (
-                        leg.get("account_key").and_then(Value::as_str),
-                        leg.get("amount").and_then(Value::as_i64),
-                    ) && amt > 0
-                    {
-                        raw_reversals.push((cur_id.clone(), k.to_string(), amt));
-                    }
-                }
-                let tax_burned = after.get("tax_burned").and_then(Value::as_i64).unwrap_or(0);
-                if tax_burned > 0
-                    && let Some(tk) = after.get("tax_sink_key").and_then(Value::as_str)
-                {
-                    raw_reversals.push((cur_id.clone(), tk.to_string(), -tax_burned));
-                }
-                let seller_net = after
-                    .get("seller_net_payout")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if seller_net > 0 {
-                    let live_held = lid_opt
-                        .and_then(|lid| self.engine.auctions.get(&lid))
-                        .is_some_and(|l| l.payout_status == PayoutStatus::Held);
-                    if live_held
-                        && let Some(lid) = lid_opt
-                        && let Some(pk) = after.get("payout_escrow_key").and_then(Value::as_str)
-                    {
-                        raw_reversals.push((cur_id.clone(), pk.to_string(), -seller_net));
-                        listings_to_clear_payout.push(lid);
-                    } else if let Some(s_legs) =
-                        after.get("seller_payout_legs").and_then(Value::as_array)
-                    {
-                        for leg in s_legs {
-                            if let (Some(k), Some(amt)) = (
-                                leg.get("account_key").and_then(Value::as_str),
-                                leg.get("amount").and_then(Value::as_i64),
-                            ) && amt > 0
-                            {
-                                raw_reversals.push((cur_id.clone(), k.to_string(), -amt));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !handled_structured_currency {
-            for ev in &tx_events {
-                if let Some(after) = &ev.state_after
-                    && let Some(cur_str) = after.get("currency_id").and_then(Value::as_str)
-                    && let Ok(cur_id) = CurrencyId::new(cur_str)
-                    && let Some(arr) = after.get("postings").and_then(Value::as_array)
-                {
-                    for leg_val in arr {
-                        if let Ok(leg) = serde_json::from_value::<CurrencyPosting>(leg_val.clone())
-                        {
-                            raw_reversals.push((cur_id.clone(), leg.account_key, -leg.delta));
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut net_rev_by_key: BTreeMap<String, i64> = BTreeMap::new();
-        for (_, key, rev) in &raw_reversals {
-            *net_rev_by_key.entry(key.clone()).or_insert(0) += *rev;
-        }
-
-        let mut currency_reversals = Vec::new();
-        let mut postings_by_currency: BTreeMap<CurrencyId, Vec<CurrencyPosting>> = BTreeMap::new();
-        for (cur_id, key, rev) in raw_reversals {
-            let net_rev = net_rev_by_key.get(&key).copied().unwrap_or(rev);
-            let would_go_neg = self
-                .engine
-                .currency_accounts
-                .get(&key)
-                .is_some_and(|a| !a.allow_negative && (a.balance + net_rev) < 0);
-            if would_go_neg {
-                blocking_reasons.push(format!(
-                    "reversing {net_rev} on `{key}` would create negative balance"
+        for (key, grant) in self
+            .iap_grants
+            .iter()
+            .filter(|(_, g)| &g.realm_id == realm_id && g.tx_id == target_tx_id)
+        {
+            if grant.clawed_back_at.is_some() {
+                out.hard.push(format!(
+                    "provider transaction `{}` was already clawed back",
+                    grant.provider_tx_id
                 ));
+                out.already_clawed_back = Some(grant.provider_tx_id.clone());
             }
-            currency_reversals.push(RollbackCurrencyDelta {
-                account_key: key.clone(),
-                currency_id: cur_id.clone(),
-                reversal_delta: rev,
-                would_go_negative: would_go_neg,
-            });
-            postings_by_currency
-                .entry(cur_id)
-                .or_default()
-                .push(CurrencyPosting {
-                    account_key: key,
-                    delta: rev,
-                });
+            out.provider_grants.push(key.clone());
         }
 
-        if mode == RollbackMode::DryRun {
-            return Ok(RollbackReport {
-                target_tx_id,
-                rollback_tx_id: None,
-                mode,
-                executed: false,
-                items: item_assessments,
-                currency_reversals,
-                tainted_items: Vec::new(),
-                blocking_reasons,
-            });
-        }
-
-        if mode == RollbackMode::Strict && !blocking_reasons.is_empty() {
-            return Err(EconomyError::RollbackBlocked {
-                tx_id: target_tx_id,
-                reason: blocking_reasons.join("; "),
-            });
-        }
-
-        // Execute Strict or Compensating rollback!
-        let rollback_tx_id = self.engine.new_tx_id(now);
-        if mode == RollbackMode::Compensating {
-            for delta in &currency_reversals {
-                if delta.would_go_negative
-                    && let Some(acc) = self.engine.currency_accounts.get_mut(&delta.account_key)
-                {
-                    acc.allow_negative = true;
+        for moved in &plan.returns {
+            let (live, owner) = self.live_item(realm_id, moved.instance_id);
+            let mut status =
+                assess_returned_item(moved, live, owner, fate(&moved.instance_id), now);
+            if status == RollbackItemStatus::CleanReturnable {
+                match self.external_account(moved.previous_owner) {
+                    Some(account) => out.returns.push((moved.clone(), account)),
+                    None => {
+                        out.soft.push(format!(
+                            "original owner for item {} was anonymized or missing",
+                            moved.instance_id
+                        ));
+                        status = RollbackItemStatus::MovedDownstream;
+                        out.taints.push(moved.instance_id);
+                    }
+                }
+            } else {
+                out.soft
+                    .push(describe_rollback_obstacle(moved.instance_id, status));
+                if live.is_some() {
+                    out.taints.push(moved.instance_id);
                 }
             }
+            out.items.push(RollbackItemAssessment {
+                instance_id: moved.instance_id,
+                original_owner_subject: Some(moved.previous_owner),
+                current_owner_subject: owner,
+                status,
+            });
         }
-        for (cur_id, postings) in &postings_by_currency {
-            if postings.len() >= 2 {
-                self.engine.apply_postings(realm_id, cur_id, postings)?;
+
+        let minted = plan.minted.iter().map(|item| (item, false));
+        let crafted = plan.crafted.iter().map(|item| (item, true));
+        for (created, is_craft) in minted.chain(crafted) {
+            let id = created.instance_id;
+            let (live, owner) = self.live_item(realm_id, id);
+            let status = assess_created_item(created, live, owner, fate(&id), now);
+            if status == RollbackItemStatus::CleanReturnable {
+                out.removals.push(id);
+            } else if is_craft {
+                // Giving the inputs back while an output survives would duplicate their value.
+                out.hard.push(describe_rollback_obstacle(id, status));
+            } else {
+                out.soft.push(describe_rollback_obstacle(id, status));
+                if live.is_some() {
+                    out.taints.push(id);
+                }
+            }
+            out.items.push(RollbackItemAssessment {
+                instance_id: id,
+                original_owner_subject: None,
+                current_owner_subject: owner,
+                status,
+            });
+        }
+
+        for consumed in &plan.consumed {
+            let id = consumed.item.instance_id;
+            let (live, owner) = self.live_item(realm_id, id);
+            let restore = assess_consumed_item(consumed, live, owner, fate(&id), now);
+            match (
+                restore,
+                self.external_account(consumed.item.owner_subject_id),
+            ) {
+                (Ok(restore), Some(account)) => {
+                    out.restores.push((consumed.clone(), account, restore));
+                }
+                (Ok(_), None) => out
+                    .hard
+                    .push(format!("owner of craft input {id} was anonymized")),
+                (Err(reason), _) => out.hard.push(reason),
             }
         }
-        for lid in listings_to_clear_payout {
-            if let Some(l) = self.engine.auctions.get_mut(&lid) {
-                l.payout_status = PayoutStatus::None;
-                l.payout_hold_until = None;
-                l.payout_amount = 0;
-                l.payout_escrow_legs.clear();
-                l.version += 1;
+
+        match plan.currency_legs(now, |sale| self.payout_state(sale)) {
+            Ok(legs) => {
+                let mut buckets =
+                    self.promo_buckets(legs.iter().map(|l| l.posting.account_key.as_str()));
+                let legs = redirect_promo_legs(legs, &mut buckets, now);
+                out.replaced = buckets.take_replaced();
+                out.warnings = expired_credit_warnings(&legs, now);
+                out.legs = legs;
+            }
+            Err(reason) => out.hard.push(reason),
+        }
+        out.held_listings = plan
+            .sales
+            .iter()
+            .filter(|sale| self.payout_state(sale) == SalePayoutState::Held)
+            .map(|sale| sale.listing_id)
+            .collect();
+        out.balances = check_rollback_balances(&out.legs, |key| {
+            self.currency_accounts.get(&key.to_string())
+        });
+        out.soft
+            .extend(out.balances.negative_accounts.values().cloned());
+        let has_effect = !out.legs.is_empty()
+            || !out.returns.is_empty()
+            || !out.removals.is_empty()
+            || !out.restores.is_empty()
+            || !out.taints.is_empty();
+        if !has_effect && out.hard.is_empty() {
+            out.hard
+                .push("nothing affected by the transaction is left to reverse".to_string());
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_rollback(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        target_tx_id: TxId,
+        mode: RollbackMode,
+        idempotency_key: &IdempotencyKey,
+        plan: RollbackAssessment,
+        corr: CorrelationId,
+        now: DateTime<Utc>,
+    ) -> Result<RollbackReport> {
+        if let Some(provider_tx_id) = &plan.already_clawed_back {
+            return Err(EconomyError::AlreadyClawedBack {
+                provider_tx_id: provider_tx_id.to_string(),
+            });
+        }
+        let blocking: Vec<&str> = match mode {
+            RollbackMode::Compensating => plan.hard.iter().map(String::as_str).collect(),
+            _ => plan
+                .hard
+                .iter()
+                .chain(&plan.soft)
+                .map(String::as_str)
+                .collect(),
+        };
+        if !blocking.is_empty() {
+            return Err(EconomyError::RollbackBlocked {
+                tx_id: target_tx_id,
+                reason: blocking.join("; "),
+            });
+        }
+
+        let rollback_tx_id = self.new_tx_id(now);
+        self.rolled_back
+            .insert((realm_id.clone(), target_tx_id), rollback_tx_id);
+        for key in plan.balances.negative_accounts.keys() {
+            if let Some(account) = self.currency_accounts.get_mut(key) {
+                account.allow_negative = true;
+            }
+        }
+        self.remember_origins(plan.replaced);
+        let mut postings: BTreeMap<CurrencyId, Vec<CurrencyPosting>> = BTreeMap::new();
+        for leg in plan.legs {
+            if let Some(renewed) = &leg.renews {
+                self.ensure_renewed_bucket(renewed, &leg.posting.account_key);
+            }
+            postings
+                .entry(leg.currency_id)
+                .or_default()
+                .push(leg.posting);
+        }
+        for (currency, postings) in &postings {
+            self.apply_postings(realm_id, currency, postings)?;
+        }
+        for listing_id in plan.held_listings {
+            if let Some(listing) = self.auctions.get_mut(&listing_id) {
+                listing.payout_status = PayoutStatus::None;
+                listing.payout_hold_until = None;
+                listing.payout_amount = 0;
+                listing.payout_escrow_legs.clear();
+                listing.version += 1;
+            }
+        }
+        for key in &plan.provider_grants {
+            if let Some(grant) = self.iap_grants.get_mut(key) {
+                grant.clawed_back_at = Some(now);
+            }
+        }
+
+        let mut touched = BTreeSet::new();
+        for (moved, account) in plan.returns {
+            if let Some(item) = self.items.get_mut(&moved.instance_id) {
+                item.account_id = account;
+                item.character_id = moved.previous_character;
+                item.container_id = moved.previous_container;
+                item.binding_policy = moved.previous_binding.unwrap_or(item.binding_policy);
+                item.version += 1;
+                touched.insert(moved.instance_id);
+            }
+        }
+        for id in &plan.removals {
+            self.items.remove(id);
+            touched.insert(*id);
+        }
+        let mut restored_items = Vec::with_capacity(plan.restores.len());
+        for (consumed, account, restore) in plan.restores {
+            let before = consumed.item;
+            let id = before.instance_id;
+            match restore {
+                CraftInputRestore::Recreate => {
+                    self.items.insert(
+                        id,
+                        ItemInstance {
+                            instance_id: id,
+                            realm_id: before.realm_id,
+                            template_id: before.template_id,
+                            account_id: account,
+                            character_id: before.character_id,
+                            container_id: before.container_id,
+                            quantity: before.quantity,
+                            binding_policy: before.binding_policy,
+                            lock: None,
+                            version: before.version.saturating_add(1),
+                            metadata: before.metadata,
+                        },
+                    );
+                }
+                CraftInputRestore::AddUnits => {
+                    if let Some(item) = self.items.get_mut(&id) {
+                        item.quantity = checked_add_i64(
+                            item.quantity,
+                            consumed.consumed_quantity,
+                            "rollback_restore_input",
+                        )?;
+                        item.version += 1;
+                    }
+                }
+            }
+            touched.insert(id);
+            restored_items.push(id);
+        }
+        // Reached in Compensating mode only: in Strict mode every taint is a blocking reason.
+        for id in &plan.taints {
+            if let Some(item) = self.items.get_mut(id) {
+                item.metadata = apply_merge_patch(
+                    &item.metadata,
+                    &json!({ "tainted": true, "tainted_by_tx": target_tx_id }),
+                );
+                item.version += 1;
+                touched.insert(*id);
             }
         }
 
@@ -2415,32 +2735,12 @@ impl MemoryAdminOps<'_> {
             EntityType::Account,
             ctx.operator_id.to_string(),
         )];
-        for (iid, orig_acc, orig_char, orig_container) in returnable_items {
-            if let Some(item) = self.engine.items.get_mut(&iid) {
-                item.account_id = orig_acc;
-                item.character_id = orig_char;
-                item.container_id = orig_container;
-                item.version += 1;
-            }
-            entity_refs.push(EntityRef::new(EntityType::Item, iid.to_string()));
-        }
-
-        let mut tainted_items = Vec::new();
-        if mode == RollbackMode::Compensating {
-            for iid in taint_candidates {
-                if let Some(item) = self.engine.items.get_mut(&iid) {
-                    item.metadata = apply_merge_patch(
-                        &item.metadata,
-                        &json!({ "tainted": true, "tainted_by_tx": target_tx_id }),
-                    );
-                    item.version += 1;
-                    tainted_items.push(iid);
-                    entity_refs.push(EntityRef::new(EntityType::Item, iid.to_string()));
-                }
-            }
-        }
-
-        self.engine.record_event(
+        entity_refs.extend(
+            touched
+                .iter()
+                .map(|id| EntityRef::new(EntityType::Item, id.to_string())),
+        );
+        self.record_event(
             realm_id,
             rollback_tx_id,
             corr,
@@ -2455,295 +2755,288 @@ impl MemoryAdminOps<'_> {
             Some(json!({
                 "target_tx_id": target_tx_id,
                 "mode": mode,
-                "tainted_items": &tainted_items,
-                "currency_reversals": &currency_reversals,
+                "tainted_items": &plan.taints,
+                "removed_items": &plan.removals,
+                "restored_items": &restored_items,
+                "currency_reversals": &plan.balances.deltas,
             })),
             entity_refs,
             now,
         );
-
-        let report = RollbackReport {
+        Ok(RollbackReport {
             target_tx_id,
             rollback_tx_id: Some(rollback_tx_id),
             mode,
             executed: true,
-            items: item_assessments,
-            currency_reversals,
-            tainted_items,
-            blocking_reasons,
-        };
-        self.engine
-            .store_idempotency(realm_id, idempotency_key, req_hash, &report, now)?;
-        Ok(report)
-    }
-
-    /// Places a newly sold or active listing's seller payout into delayed payout hold (used by risk engine).
-    pub fn set_auction_payout_hold(
-        &mut self,
-        ctx: &AdminContext,
-        realm_id: &RealmId,
-        listing_id: ListingId,
-        hold_until: DateTime<Utc>,
-    ) -> Result<AuctionListing> {
-        let now = self.engine.clock.now();
-        let listing = self
-            .engine
-            .auctions
-            .get_mut(&listing_id)
-            .filter(|l| &l.realm_id == realm_id)
-            .ok_or_else(|| EconomyError::NotFound {
-                entity_type: "listing".to_string(),
-                entity_id: listing_id.to_string(),
-            })?;
-        listing.payout_hold_until = Some(hold_until);
-        listing.version += 1;
-        let cloned = listing.clone();
-        let tx_id = self.engine.new_tx_id(now);
-        let corr = self.engine.new_correlation_id(now);
-        self.engine.record_event(
-            realm_id,
-            tx_id,
-            corr,
-            None,
-            None,
-            Some(ctx.operator_id.to_string()),
-            None,
-            EventSource::RiskEngine,
-            EventType::AuctionPayoutHeld,
-            Some(ctx.reason.clone()),
-            None,
-            Some(json!({ "listing_id": listing_id, "payout_hold_until": hold_until })),
-            vec![EntityRef::new(EntityType::Listing, listing_id.to_string())],
-            now,
-        );
-        Ok(cloned)
+            items: plan.items,
+            currency_reversals: plan.balances.deltas,
+            tainted_items: plan.taints,
+            blocking_reasons: plan.soft,
+            warnings: plan.warnings,
+            hard_blocking_reasons: Vec::new(),
+            removed_items: plan.removals,
+            restored_items,
+        })
     }
 }
 
 impl MemorySweeperOps<'_> {
     /// Settles up to `batch_size` expired active auctions: sells to highest bidder if present
-    /// (honoring any configured `payout_hold_until`), or unlocks item & forfeits deposit if no bids.
+    /// (honoring any payout hold), or unlocks item & forfeits deposit if no bids. Realms with
+    /// paused auctions are skipped, so a pause never burns a deposit.
     pub fn sweep_expired_auctions(&mut self, batch_size: usize) -> Result<usize> {
         let now = self.engine.clock.now();
-        let expired: Vec<AuctionListing> = self
-            .engine
-            .auctions
-            .values()
-            .filter(|l| l.status == AuctionStatus::Active && l.expires_at <= now)
-            .take(batch_size)
-            .cloned()
-            .collect();
-
-        let count = expired.len();
-        for mut listing in expired {
-            let tx_id = self.engine.new_tx_id(now);
-            let corr = self.engine.new_correlation_id(now);
-
-            if let (Some(winner), Some(winning_bid)) = (
-                listing.highest_bidder_account_id.clone(),
-                listing.highest_bid,
-            ) {
-                let bid_key = escrow_auction_bid_account_key(
-                    &listing.realm_id,
-                    listing.listing_id,
-                    &listing.currency_id,
-                );
-                let recv = listing
-                    .highest_bidder_receive_container
-                    .clone()
-                    .unwrap_or_else(|| self.engine.config.default_trade_receive_container.clone());
-                let hold = listing.payout_hold_until;
-                self.engine.settle_sold_auction(
-                    listing.listing_id,
-                    &winner,
-                    listing.highest_bidder_character_id.clone(),
-                    recv,
-                    winning_bid,
-                    listing.bid_escrow_legs.clone(),
-                    bid_key,
-                    EventType::AuctionExpired,
-                    EventSource::ExpirySweeper,
-                    None,
-                    hold,
-                    tx_id,
-                    corr,
-                    now,
-                )?;
-            } else {
-                // Zero bids: unlock item back to seller and forfeit posting deposit.
-                if listing.listing_deposit > 0 {
-                    let dep_key = escrow_auction_deposit_account_key(
-                        &listing.realm_id,
-                        listing.listing_id,
-                        &listing.currency_id,
-                    );
-                    let sink_key = system_sink_stripe(
-                        &listing.realm_id,
-                        "auction_deposit_forfeit",
-                        &listing.currency_id,
-                        self.engine.next_seq(),
-                    );
-                    let system_owner = AccountId::new("system")?;
-                    self.engine.ensure_currency_account(
-                        sink_key.clone(),
-                        &listing.realm_id,
-                        &system_owner,
-                        None,
-                        &listing.currency_id,
-                        CurrencyBucket::Free,
-                        None,
-                        true,
-                    );
-                    let postings = vec![
-                        CurrencyPosting {
-                            account_key: dep_key,
-                            delta: -listing.listing_deposit,
-                        },
-                        CurrencyPosting {
-                            account_key: sink_key,
-                            delta: listing.listing_deposit,
-                        },
-                    ];
-                    self.engine.apply_postings(
-                        &listing.realm_id,
-                        &listing.currency_id,
-                        &postings,
-                    )?;
-                    listing.deposit_escrow_legs.clear();
-                }
-
-                if let Some(item) = self.engine.items.get_mut(&listing.instance_id) {
-                    item.lock = None;
-                    item.version += 1;
-                }
-                listing.status = AuctionStatus::Expired;
-                listing.closed_at = Some(now);
-                listing.version += 1;
-                self.engine
-                    .auctions
-                    .insert(listing.listing_id, listing.clone());
-
-                let seller_subj =
-                    self.engine
-                        .ensure_subject(&listing.realm_id, &listing.seller_account_id, now);
-                self.engine.record_event(
-                    &listing.realm_id,
-                    tx_id,
-                    corr,
-                    None,
-                    None,
-                    None,
-                    None,
-                    EventSource::ExpirySweeper,
-                    EventType::AuctionExpired,
-                    Some("no_bids".to_string()),
-                    None,
-                    Some(auction_event_snapshot(&listing, seller_subj, None)),
-                    vec![
-                        EntityRef::new(EntityType::Listing, listing.listing_id.to_string()),
-                        EntityRef::new(EntityType::Item, listing.instance_id.to_string()),
-                        EntityRef::new(EntityType::Account, seller_subj.to_string()),
-                    ],
-                    now,
-                );
-            }
-        }
-        Ok(count)
+        let due = |l: &AuctionListing| l.status == AuctionStatus::Active && l.expires_at <= now;
+        Ok(self.sweep_listings(
+            batch_size,
+            "sweep_expired_auctions",
+            due,
+            Self::settle_expired,
+        ))
     }
 
-    /// Releases up to `batch_size` delayed auction payouts whose `payout_hold_until <= now`.
-    pub fn sweep_due_auction_payouts(&mut self, batch_size: usize) -> Result<usize> {
+    /// Applies `settle` atomically to each due listing of an unpaused realm until `batch_size`
+    /// succeeded. A failing listing is left untouched, recorded, and skipped.
+    fn sweep_listings(
+        &mut self,
+        batch_size: usize,
+        action: &str,
+        due: impl Fn(&AuctionListing) -> bool,
+        settle: impl Fn(&mut Self, AuctionListing, CorrelationId, DateTime<Utc>) -> Result<()>,
+    ) -> usize {
         let now = self.engine.clock.now();
-        let due: Vec<AuctionListing> = self
+        let rows: Vec<AuctionListing> = self
             .engine
             .auctions
             .values()
-            .filter(|l| {
-                l.status == AuctionStatus::Sold
-                    && l.payout_status == PayoutStatus::Held
-                    && l.payout_hold_until.is_some_and(|t| t <= now)
-            })
-            .take(batch_size)
+            .filter(|l| due(l) && !self.engine.auctions_paused(&l.realm_id))
             .cloned()
             .collect();
+        let mut count = 0;
+        for listing in rows {
+            if count == batch_size {
+                break;
+            }
+            let (realm_id, listing_id) = (listing.realm_id.clone(), listing.listing_id);
+            let corr = self.engine.new_correlation_id(now);
+            let sp = self.engine.begin();
+            let res = settle(self, listing, corr, now);
+            match self.engine.end(sp, res) {
+                Ok(()) => count += 1,
+                Err(err) => self.engine.record_rejection(
+                    &realm_id,
+                    corr,
+                    None,
+                    None,
+                    Some(EntityType::Listing),
+                    Some(listing_id.to_string()),
+                    action,
+                    &err,
+                    now,
+                ),
+            }
+        }
+        count
+    }
 
-        let count = due.len();
-        for mut listing in due {
-            let seller_subj =
-                self.engine
-                    .ensure_subject(&listing.realm_id, &listing.seller_account_id, now);
-            let seller_owner_str = seller_subj.to_string();
-            let seller_owner_id = AccountId::new(seller_owner_str.clone())?;
-            let payout_key = escrow_auction_payout_account_key(
+    fn settle_expired(
+        &mut self,
+        mut listing: AuctionListing,
+        corr: CorrelationId,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx_id = self.engine.new_tx_id(now);
+        if let (Some(winner), Some(winning_bid)) = (
+            listing.highest_bidder_account_id.clone(),
+            listing.highest_bid,
+        ) {
+            let bid_key = escrow_auction_bid_account_key(
                 &listing.realm_id,
                 listing.listing_id,
                 &listing.currency_id,
             );
-            let mut postings = vec![CurrencyPosting {
-                account_key: payout_key,
-                delta: -listing.payout_amount,
-            }];
-            for leg in &listing.payout_escrow_legs {
-                let target_key = player_currency_account_key(
+            let recv = listing
+                .highest_bidder_receive_container
+                .clone()
+                .unwrap_or_else(|| self.engine.config.default_trade_receive_container.clone());
+            let hold = listing.payout_hold_until;
+            self.engine.settle_sold_auction(
+                listing.listing_id,
+                &winner,
+                listing.highest_bidder_character_id.clone(),
+                recv,
+                winning_bid,
+                listing.bid_escrow_legs.clone(),
+                bid_key,
+                EventType::AuctionExpired,
+                EventSource::ExpirySweeper,
+                None,
+                hold,
+                tx_id,
+                corr,
+                now,
+            )?;
+        } else {
+            // Zero bids: unlock item back to seller and forfeit posting deposit.
+            if listing.listing_deposit > 0 {
+                let dep_key = escrow_auction_deposit_account_key(
                     &listing.realm_id,
-                    &seller_owner_str,
-                    listing.seller_character_id.as_ref(),
+                    listing.listing_id,
                     &listing.currency_id,
-                    leg.bucket,
-                    leg.expires_at,
                 );
+                let sink_key = system_sink_stripe(
+                    &listing.realm_id,
+                    "auction_deposit_forfeit",
+                    &listing.currency_id,
+                    self.engine.next_seq(),
+                );
+                let system_owner = AccountId::new("system")?;
                 self.engine.ensure_currency_account(
-                    target_key.clone(),
+                    sink_key.clone(),
                     &listing.realm_id,
-                    &seller_owner_id,
-                    listing.seller_character_id.clone(),
+                    &system_owner,
+                    None,
                     &listing.currency_id,
-                    leg.bucket,
-                    leg.expires_at,
-                    false,
+                    CurrencyBucket::Free,
+                    None,
+                    true,
                 );
-                postings.push(CurrencyPosting {
-                    account_key: target_key,
-                    delta: leg.amount,
-                });
+                let postings = vec![
+                    CurrencyPosting {
+                        account_key: dep_key,
+                        delta: -listing.listing_deposit,
+                    },
+                    CurrencyPosting {
+                        account_key: sink_key,
+                        delta: listing.listing_deposit,
+                    },
+                ];
+                self.engine
+                    .apply_postings(&listing.realm_id, &listing.currency_id, &postings)?;
+                listing.deposit_escrow_legs.clear();
             }
-            self.engine
-                .apply_postings(&listing.realm_id, &listing.currency_id, &postings)?;
 
-            listing.payout_status = PayoutStatus::Settled;
-            listing.payout_escrow_legs.clear();
+            if let Some(item) = self.engine.items.get_mut(&listing.instance_id) {
+                item.lock = None;
+                item.version += 1;
+            }
+            listing.status = AuctionStatus::Expired;
+            listing.closed_at = Some(now);
             listing.version += 1;
             self.engine
                 .auctions
                 .insert(listing.listing_id, listing.clone());
 
-            let tx_id = self.engine.new_tx_id(now);
-            let corr = self.engine.new_correlation_id(now);
+            let seller_subj =
+                self.engine
+                    .ensure_subject(&listing.realm_id, &listing.seller_account_id, now);
             self.engine.record_event(
                 &listing.realm_id,
                 tx_id,
                 corr,
                 None,
                 None,
-                Some(seller_owner_str.clone()),
-                listing.seller_character_id.clone(),
+                None,
+                None,
                 EventSource::ExpirySweeper,
-                EventType::AuctionPayoutSettled,
+                EventType::AuctionExpired,
+                Some("no_bids".to_string()),
                 None,
-                None,
-                Some(json!({
-                    "listing_id": listing.listing_id,
-                    "seller_subject_id": seller_subj,
-                    "payout_amount": listing.payout_amount,
-                })),
+                Some(auction_event_snapshot(&listing, seller_subj, None)),
                 vec![
                     EntityRef::new(EntityType::Listing, listing.listing_id.to_string()),
-                    EntityRef::new(EntityType::Account, seller_owner_str),
+                    EntityRef::new(EntityType::Item, listing.instance_id.to_string()),
+                    EntityRef::new(EntityType::Account, seller_subj.to_string()),
                 ],
                 now,
             );
         }
-        Ok(count)
+        Ok(())
+    }
+
+    /// Releases up to `batch_size` delayed auction payouts whose `payout_hold_until <= now`,
+    /// skipping realms with paused auctions.
+    pub fn sweep_due_auction_payouts(&mut self, batch_size: usize) -> Result<usize> {
+        let now = self.engine.clock.now();
+        let due = |l: &AuctionListing| {
+            l.status == AuctionStatus::Sold
+                && l.payout_status == PayoutStatus::Held
+                && l.payout_hold_until.is_some_and(|t| t <= now)
+        };
+        Ok(self.sweep_listings(
+            batch_size,
+            "sweep_due_auction_payouts",
+            due,
+            Self::release_payout,
+        ))
+    }
+
+    fn release_payout(
+        &mut self,
+        mut listing: AuctionListing,
+        corr: CorrelationId,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let seller_subj =
+            self.engine
+                .ensure_subject(&listing.realm_id, &listing.seller_account_id, now);
+        let seller_owner_str = seller_subj.to_string();
+        let seller_owner_id = AccountId::new(seller_owner_str.clone())?;
+        let payout_key = escrow_auction_payout_account_key(
+            &listing.realm_id,
+            listing.listing_id,
+            &listing.currency_id,
+        );
+        let mut postings = vec![CurrencyPosting {
+            account_key: payout_key,
+            delta: -listing.payout_amount,
+        }];
+        let credits = self.engine.seller_credits(
+            &listing,
+            &seller_owner_id,
+            &listing.payout_escrow_legs,
+            now,
+        );
+        postings.extend(credits.iter().map(|leg| CurrencyPosting {
+            account_key: leg.account_key.clone(),
+            delta: leg.amount,
+        }));
+        self.engine
+            .apply_postings(&listing.realm_id, &listing.currency_id, &postings)?;
+
+        listing.payout_status = PayoutStatus::Settled;
+        listing.payout_escrow_legs.clear();
+        listing.version += 1;
+        self.engine
+            .auctions
+            .insert(listing.listing_id, listing.clone());
+
+        let tx_id = self.engine.new_tx_id(now);
+        self.engine.record_event(
+            &listing.realm_id,
+            tx_id,
+            corr,
+            None,
+            None,
+            Some(seller_owner_str.clone()),
+            listing.seller_character_id.clone(),
+            EventSource::ExpirySweeper,
+            EventType::AuctionPayoutSettled,
+            None,
+            None,
+            Some(json!({
+                "listing_id": listing.listing_id,
+                "seller_subject_id": seller_subj,
+                "payout_amount": listing.payout_amount,
+                "seller_payout_legs": credits,
+            })),
+            vec![
+                EntityRef::new(EntityType::Listing, listing.listing_id.to_string()),
+                EntityRef::new(EntityType::Account, seller_owner_str),
+            ],
+            now,
+        );
+        Ok(())
     }
 }
 
