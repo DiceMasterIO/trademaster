@@ -170,7 +170,7 @@ fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
 
 /// The one place that takes a connection, and only to open a transaction on it.
 const OPENS_TRANSACTIONS: &str =
-    "self.pool.acquire().await {Ok(conn) => {let opening = Transaction::begin(conn,";
+    "self.pool.acquire().await {Ok(conn) => {let begin = Some(statement.clone().into());";
 
 /// A statement executed directly on the pool runs in autocommit mode, where a pooler may
 /// split it. The pool may only be touched by the helpers that open transactions.

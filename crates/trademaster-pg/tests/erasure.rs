@@ -836,7 +836,8 @@ async fn others_play_on_while_a_player_with_a_long_history_is_erased() {
     let (erased, took) = erasure.await.unwrap();
     println!("{rows} rows: erasure {took:?}, {bids} bids meanwhile, slowest {slowest:?}");
     assert!(!erased.unwrap().erasure_pending);
-    assert!(slowest < std::time::Duration::from_secs(1), "{slowest:?}");
+    // Blocked by the erasure it would take the lock timeout of 5 s; a busy disk takes less.
+    assert!(slowest < std::time::Duration::from_secs(3), "{slowest:?}");
     assert_eq!(
         columns_containing(&econ, "gone-pii").await,
         Vec::<String>::new()

@@ -128,13 +128,18 @@ impl State {
         self.lock().schema == Some(Some(latest_schema_version()))
     }
 
+    /// A probe that hangs has not failed yet, so an old success does not count.
+    fn database_answers(&self, inner: &Inner) -> bool {
+        inner.database_up
+            && inner
+                .probed_at
+                .is_some_and(|at| at.elapsed() <= self.probe_valid_for)
+    }
+
     /// Why the worker is not ready, if it is not.
     pub(crate) fn not_ready(&self) -> Option<&'static str> {
         let inner = self.lock();
-        let fresh = inner
-            .probed_at
-            .is_some_and(|at| at.elapsed() <= self.probe_valid_for);
-        if !inner.database_up || !fresh {
+        if !self.database_answers(&inner) {
             return Some("database unreachable");
         }
         match inner.schema.flatten() {
@@ -208,8 +213,8 @@ impl State {
         single(
             &mut out,
             "trademaster_database_up",
-            "1 when the last database probe succeeded.",
-            f64::from(u8::from(inner.database_up)),
+            "1 when the database answered a recent probe.",
+            f64::from(u8::from(self.database_answers(&inner))),
         );
         single(
             &mut out,

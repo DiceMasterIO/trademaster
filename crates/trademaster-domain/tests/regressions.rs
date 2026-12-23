@@ -343,3 +343,17 @@ fn nul_bytes_are_rejected_in_ids_reasons_and_metadata() {
         );
     }
 }
+
+#[test]
+fn ids_that_differ_only_in_surrounding_whitespace_never_become_one_owner() {
+    for id in [" a", "a ", "a\t", "\na", "a\u{a0}", "a\u{85}"] {
+        for result in [
+            trademaster_domain::AccountId::new(id).map(|_| ()),
+            trademaster_domain::CurrencyId::new(id).map(|_| ()),
+            trademaster_domain::IdempotencyKey::new(id).map(|_| ()),
+        ] {
+            assert_eq!(result.unwrap_err().code(), "InvalidInput", "{id:?}");
+        }
+    }
+    assert!(trademaster_domain::AccountId::new("a b").is_ok());
+}

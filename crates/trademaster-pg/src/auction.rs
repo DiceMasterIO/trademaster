@@ -16,7 +16,8 @@ use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use trademaster_domain::events::OUTBOX_SCHEMA_VERSION;
 use trademaster_domain::{
@@ -639,15 +640,30 @@ impl PgEconomy {
         let mut positions: Vec<i32> = Vec::with_capacity(rows.len());
         let mut legs: Vec<EscrowCurrencyLeg> = Vec::with_capacity(rows.len());
         let mut renewed = Vec::new();
+        let mut known: HashMap<(Uuid, String, String), usize> = HashMap::with_capacity(rows.len());
         for row in &rows {
             let mut leg = decode_escrow_leg(row)?;
             if let Some(previous) = leg.stop_clock(held) {
                 renewed.push((previous, leg.source_account_key.clone()));
             }
-            listing_ids.push(row.try_get("listing_id")?);
-            kinds.push(row.try_get("escrow_kind")?);
-            positions.push(row.try_get("position")?);
-            legs.push(leg);
+            let listing_id: Uuid = row.try_get("listing_id")?;
+            let kind: String = row.try_get("escrow_kind")?;
+            let position: i32 = row.try_get("position")?;
+            // See `merge_escrow_legs`.
+            match known.entry((listing_id, kind.clone(), leg.source_account_key.clone())) {
+                Entry::Occupied(same) => {
+                    let at = *same.get();
+                    legs[at].amount = legs[at].amount.saturating_add(leg.amount);
+                    positions[at] = positions[at].min(position);
+                }
+                Entry::Vacant(new) => {
+                    new.insert(legs.len());
+                    listing_ids.push(listing_id);
+                    kinds.push(kind);
+                    positions.push(position);
+                    legs.push(leg);
+                }
+            }
         }
         self.ensure_renewed_buckets_in_tx(tx, &renewed).await?;
         stmt::query(&self.sql(

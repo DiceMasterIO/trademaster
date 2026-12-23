@@ -66,6 +66,23 @@ impl EscrowCurrencyLeg {
     }
 }
 
+/// Joins legs that name the same account. Extending two expiries that are less than a
+/// millisecond apart can make their buckets one and the same.
+pub fn merge_escrow_legs(legs: &mut Vec<EscrowCurrencyLeg>) {
+    let mut merged: Vec<EscrowCurrencyLeg> = Vec::with_capacity(legs.len());
+    for leg in legs.drain(..) {
+        match merged
+            .iter_mut()
+            .find(|m| m.source_account_key == leg.source_account_key)
+        {
+            // Together the legs are one bid or deposit, whose amount fits.
+            Some(m) => m.amount = m.amount.saturating_add(leg.amount),
+            None => merged.push(leg),
+        }
+    }
+    *legs = merged;
+}
+
 /// Lifecycle state of a P2P trade session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

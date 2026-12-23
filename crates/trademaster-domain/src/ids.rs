@@ -136,24 +136,31 @@ macro_rules! define_string_id {
         }
 
         impl $name {
-            /// Validates and constructs a non-empty bounded identifier without NUL characters.
+            /// Validates and constructs a non-empty bounded identifier without NUL characters or
+            /// surrounding whitespace.
             pub fn new(raw: impl Into<String>) -> Result<Self> {
                 let value = raw.into();
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
+                if value.trim().is_empty() {
                     return Err(EconomyError::InvalidInput {
                         field: stringify!($name).to_string(),
                         reason: "must not be empty".to_string(),
                     });
                 }
-                if trimmed.len() > $max_len {
+                // Removing it would make one owner of two players whose ids the game tells apart.
+                if value.trim().len() != value.len() {
+                    return Err(EconomyError::InvalidInput {
+                        field: stringify!($name).to_string(),
+                        reason: "must not begin or end with whitespace".to_string(),
+                    });
+                }
+                if value.len() > $max_len {
                     return Err(EconomyError::InvalidInput {
                         field: stringify!($name).to_string(),
                         reason: format!("exceeds maximum length of {}", $max_len),
                     });
                 }
-                reject_nul(stringify!($name), trimmed)?;
-                Ok(Self(trimmed.to_string()))
+                reject_nul(stringify!($name), &value)?;
+                Ok(Self(value))
             }
 
             /// Returns the underlying string slice.

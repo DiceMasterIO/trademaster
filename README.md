@@ -798,7 +798,9 @@ does the same for other programs. `outbox-consumers` shows the resulting backlog
    - `account ids starting with "erased:" are reserved` (error): rename those
      accounts, then migrate again.
 5. **Run erasure again** (`anonymize`) for every player erased before the
-   upgrade. Earlier releases left their ids in items, trades, and listings.
+   upgrade, and before any worker, sweep, or server starts: a sweep would
+   register the old id again. Earlier releases left their ids in items, trades,
+   and listings.
 6. Run `verify-invariants`. Accounts in ledger partitions that were detached and
    dropped before the upgrade fail as `account_ledger_mismatch`; see below.
 7. Start the new processes.

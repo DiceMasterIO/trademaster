@@ -54,7 +54,7 @@ pub use sweeper::{
 };
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Connection, PgPool};
+use sqlx::{Executor, PgPool, Row};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +75,8 @@ pub struct PgEconomy {
     pub(crate) config: PgConfig,
     /// Loaded from `engine_secrets` on first use, so every node of a deployment shares it.
     token_signer: Arc<OnceCell<TokenSigner>>,
+    /// Whether the pool closes connections that come back with a transaction open.
+    pool_checks_release: bool,
 }
 
 impl PgEconomy {
@@ -103,8 +105,8 @@ impl PgEconomy {
                 Box::pin(async move {
                     // Without a limit, a connection whose server lost power keeps its place in
                     // the pool until the kernel gives up on it, which takes a quarter of an hour.
-                    match tokio::time::timeout(RELEASE_CHECK_TIMEOUT, conn.ping()).await {
-                        Ok(alive) => alive.map(|()| true),
+                    match tokio::time::timeout(RELEASE_CHECK_TIMEOUT, is_idle(conn)).await {
+                        Ok(idle) => idle,
                         Err(_) => Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
                     }
                 })
@@ -116,16 +118,22 @@ impl PgEconomy {
             pool,
             config,
             token_signer: Arc::default(),
+            pool_checks_release: true,
         })
     }
 
     /// Wraps an existing [`PgPool`] with [`PgConfig`].
+    ///
+    /// Prefer [`Self::connect`]: it sets up the pool so that a dead or silent connection costs
+    /// the next operation nothing. A pool made elsewhere keeps a connection to a server that
+    /// fell silent until the operating system gives it up.
     pub fn from_pool(pool: PgPool, config: PgConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
             pool,
             config,
             token_signer: Arc::default(),
+            pool_checks_release: false,
         })
     }
 
@@ -208,4 +216,13 @@ impl PgEconomy {
     pub fn sql(&self, template: &str) -> stmt::SqlText {
         self.config.sql(template)
     }
+}
+
+/// Whether the connection answers and has no transaction open, so that the next operation does
+/// not continue somebody else's. Outside a transaction `now()` is the time of the statement.
+async fn is_idle(conn: &mut sqlx::PgConnection) -> std::result::Result<bool, sqlx::Error> {
+    // As plain text this takes one round trip.
+    conn.fetch_one("SELECT now() = statement_timestamp()")
+        .await?
+        .try_get(0)
 }

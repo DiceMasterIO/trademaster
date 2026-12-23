@@ -577,6 +577,39 @@ async fn a_pause_neither_settles_listings_nor_burns_deposits_and_extends_them_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn auctions_resume_when_two_expiries_of_one_bid_become_the_same() {
+    let url = require_db!();
+    let w = World::new(&url, "merge").await;
+    let promo = CurrencyBucket::PromoExpiring;
+    // In two buckets, because account keys count whole milliseconds. Half a millisecond later
+    // both fall into the same one.
+    let whole = DateTime::from_timestamp_millis(w.in_hours(480).timestamp_millis()).unwrap();
+    for (micros, amount) in [(900, 40), (1_000, 60)] {
+        let expiry = Some(whole + Duration::microseconds(micros));
+        grant_bucket(&w.econ, "b", promo, expiry, amount).await;
+    }
+    let listing = w.list("seller", |r| r.expires_at = w.in_hours(5)).await;
+    bid(&w.econ, listing.listing_id, "b", 100).await.unwrap();
+    let pause = async |on| {
+        w.econ
+            .admin()
+            .set_auctions_paused(&admin(), &realm(), on)
+            .await
+    };
+    pause(true).await.unwrap();
+    w.clock
+        .advance(Duration::hours(1) + Duration::microseconds(500));
+    pause(false).await.unwrap();
+
+    let legs = "SELECT amount FROM {{S}}.auction_escrow_legs WHERE escrow_kind = 'bid'";
+    assert_eq!(count(&w.econ, legs).await, 100);
+    w.clock.advance(Duration::hours(6));
+    assert!(w.econ.sweeper().sweep_all(10).await.is_ok());
+    assert_eq!(bucket_balance(&w.econ, "seller", promo).await, 100);
+    w.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_trading_pause_stops_transfers_between_accounts_but_not_within_one() {
     let url = require_db!();
     let w = World::new(&url, "tpause").await;

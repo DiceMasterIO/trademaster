@@ -355,12 +355,28 @@ impl PgEconomy {
         loop {
             let (lost, pause) = match self.pool.acquire().await {
                 Ok(conn) => {
-                    let opening = Transaction::begin(conn, Some(statement.clone().into()));
+                    let begin = Some(statement.clone().into());
+                    // On a task of its own, because callers give up at any moment: until BEGIN
+                    // has been answered the driver does not know of the transaction and would
+                    // not roll it back, and the next user of the connection would silently
+                    // continue it, with its age and its settings. The task drops a transaction
+                    // nobody waits for, which rolls it back.
+                    //
+                    // Giving up on a silent server after all is safe only where the pool closes
+                    // such a connection, see `is_idle`. Elsewhere it is left to the kernel.
+                    let limit = if self.pool_checks_release {
+                        patience
+                    } else {
+                        StdDuration::MAX
+                    };
+                    let opening =
+                        tokio::spawn(tokio::time::timeout(limit, Transaction::begin(conn, begin)));
                     // Half the time, so that one silent connection leaves time for another one.
                     match tokio::time::timeout(patience / 2, opening).await {
-                        Ok(Ok(tx)) => return Ok(tx),
-                        Ok(Err(err)) => (err, StdDuration::ZERO),
-                        Err(_) => (
+                        Ok(Ok(Ok(Ok(tx)))) => return Ok(tx),
+                        Ok(Ok(Ok(Err(err)))) => (err, StdDuration::ZERO),
+                        Ok(Err(_)) => (sqlx::Error::WorkerCrashed, StdDuration::ZERO),
+                        Ok(Ok(Err(_))) | Err(_) => (
                             sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()),
                             StdDuration::ZERO,
                         ),

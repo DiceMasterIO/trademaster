@@ -7,7 +7,7 @@ use crate::ids::{
     AccountId, CharacterId, ContainerId, CurrencyId, InstanceId, ListingId, RealmId, TemplateId,
     reject_nul,
 };
-use crate::trade::EscrowCurrencyLeg;
+use crate::trade::{EscrowCurrencyLeg, merge_escrow_legs};
 use crate::types::{
     CurrencyPosting, ItemInstance, MIN_LATE_PROCEEDS_SECS, SettlementTimes, SpendPriority,
     checked_add_i64, checked_sub_i64, validate_metadata,
@@ -437,6 +437,8 @@ impl AuctionListing {
             waits |= leg.expires_at.is_some();
             leg.stop_clock(paused_for);
         }
+        merge_escrow_legs(&mut self.bid_escrow_legs);
+        merge_escrow_legs(&mut self.deposit_escrow_legs);
         let ended = self.expires_at <= paused_at;
         if !ended {
             self.expires_at = saturating_deadline(self.expires_at, paused_for);
