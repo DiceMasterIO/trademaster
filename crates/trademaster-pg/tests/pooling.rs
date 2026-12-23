@@ -168,6 +168,10 @@ fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// The one place that takes a connection, and only to open a transaction on it.
+const OPENS_TRANSACTIONS: &str =
+    "self.pool.acquire().await {Ok(conn) => {let opening = Transaction::begin(conn,";
+
 /// A statement executed directly on the pool runs in autocommit mode, where a pooler may
 /// split it. The pool may only be touched by the helpers that open transactions.
 #[test]
@@ -175,7 +179,7 @@ fn engine_sources_never_execute_outside_a_transaction() {
     let allowed = [
         ("lib.rs", "&self.pool"),
         ("lib.rs", "Ok(Self { pool, config })"),
-        ("internal.rs", "self.pool.begin_with(begin).await?"),
+        ("internal.rs", OPENS_TRANSACTIONS),
     ];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
@@ -216,7 +220,7 @@ fn engine_sources_never_execute_outside_a_transaction() {
             ".fetch_all(pool",
             "pool.acquire",
         ] {
-            if code.contains(call) {
+            if code.replacen(OPENS_TRANSACTIONS, "", 1).contains(call) {
                 offences.push(format!("{name}: {call}"));
             }
         }

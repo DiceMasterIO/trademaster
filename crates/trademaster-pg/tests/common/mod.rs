@@ -6,6 +6,7 @@ pub mod legacy;
 pub mod market;
 pub mod pooler;
 pub mod rollback;
+pub mod wire;
 
 pub use chrono::{DateTime, Duration, Utc};
 pub use serde_json::json;

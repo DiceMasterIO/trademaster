@@ -6,7 +6,8 @@ use crate::PgEconomy;
 use crate::config::ClockSource;
 use crate::erasure::{erased_alias_error, is_erased_alias, reject_erased_accounts};
 use crate::error::{
-    is_missing_partition_error, is_statement_timeout, is_transient_sqlx_error, map_sqlx_error,
+    is_connection_lost, is_missing_partition_error, is_statement_timeout, is_transient_sqlx_error,
+    map_sqlx_error,
 };
 use crate::migrate::advisory_lock_key;
 use crate::stmt;
@@ -14,9 +15,11 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::postgres::types::PgInterval;
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::time::{Duration as StdDuration, Instant};
 use trademaster_domain::events::OUTBOX_SCHEMA_VERSION;
@@ -167,6 +170,12 @@ impl MarketGate {
 /// it meanwhile, so the realm is effectively paused from the first moment.
 const GATE_WAIT_MS: u64 = 60_000;
 
+/// Pause between attempts to reach a server that is not there.
+const RECONNECT_PAUSE: StdDuration = StdDuration::from_millis(100);
+
+/// How long a caller who is told to retry waits for that to be recorded.
+const BUSY_LOG_TIMEOUT: StdDuration = StdDuration::from_secs(1);
+
 /// Outcome of claiming an idempotency key inside an active transaction.
 pub(crate) enum IdempotencyClaim<T> {
     /// This transaction owns the key and should execute the mutation.
@@ -182,6 +191,31 @@ impl PgEconomy {
     pub async fn begin_tx(&self) -> TxResult<(Transaction<'static, Postgres>, DateTime<Utc>)> {
         self.begin_with("BEGIN", self.config.statement_timeout_ms, None)
             .await
+    }
+
+    /// Like [`Self::begin_tx`], but its commit does not wait for the disk, for work that is
+    /// repeated or may be missed: when Postgres crashes within moments of the commit, the
+    /// transaction can be undone as a whole. Nothing committed durably afterwards is ever kept
+    /// without it. [`Self::make_durable`] takes this back.
+    #[doc(hidden)]
+    pub async fn begin_forgettable_tx(
+        &self,
+    ) -> TxResult<(Transaction<'static, Postgres>, DateTime<Utc>)> {
+        self.begin_with(
+            "BEGIN; SET LOCAL synchronous_commit = off",
+            self.config.statement_timeout_ms,
+            None,
+        )
+        .await
+    }
+
+    /// Makes the commit of a [`Self::begin_forgettable_tx`] transaction as durable as any other.
+    #[doc(hidden)]
+    pub async fn make_durable(&self, tx: &mut Transaction<'_, Postgres>) -> TxResult<()> {
+        stmt::query(&self.sql("SET LOCAL synchronous_commit TO DEFAULT"))
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     /// Like [`Self::begin_tx`] but read-only. Reads need a transaction too: a transaction
@@ -255,31 +289,92 @@ impl PgEconomy {
         statement_timeout_ms: u64,
         lock_first: Option<&str>,
     ) -> TxResult<(Transaction<'static, Postgres>, DateTime<Utc>)> {
-        let mut tx = self.pool.begin_with(begin).await?;
+        let mut tx = self.open_tx(begin, statement_timeout_ms).await?;
         if let Some(lock) = lock_first {
-            let timeout = format!("SET LOCAL lock_timeout = {}", self.config.lock_timeout_ms);
-            stmt::query(&timeout).execute(&mut *tx).await?;
             stmt::query(&self.sql(lock)).execute(&mut *tx).await?;
         }
-        let lock_arg = format!("{}ms", self.config.lock_timeout_ms);
-        let stmt_arg = format!("{statement_timeout_ms}ms");
-        let row = stmt::query(&self.sql(
-            "SELECT set_config('lock_timeout', $1, true), \
-                    set_config('statement_timeout', $2, true), \
-                    set_config('trademaster.generation', $3, true), \
-                    NOW() AS ts",
-        ))
-        .bind(lock_arg)
-        .bind(stmt_arg)
-        .bind(ENGINE_GENERATION)
-        .fetch_one(&mut *tx)
-        .await?;
-
         let now = match &self.config.clock {
-            ClockSource::PostgresServerTime => row.try_get::<DateTime<Utc>, _>("ts")?,
+            ClockSource::PostgresServerTime => {
+                stmt::query_scalar(&self.sql("SELECT NOW()"))
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
             ClockSource::Injected(clock) => clock.now(),
         };
         Ok((tx, now))
+    }
+
+    /// Ends `tx` and waits for it: commits if `result` is `Ok`, otherwise rolls back.
+    ///
+    /// Merely dropping a failed transaction rolls it back in the background. Until that has
+    /// happened its advisory locks are still held, and the next attempt to take one on another
+    /// connection would mistake them for another node at work.
+    pub(crate) async fn finish_tx<T>(
+        tx: Transaction<'static, Postgres>,
+        result: TxResult<T>,
+    ) -> TxResult<T> {
+        match result {
+            Ok(value) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(failure) => {
+                if let Err(error) = tx.rollback().await {
+                    tracing::debug!(%error, "could not roll back; the server will");
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Opens a transaction and applies its settings in a single round trip.
+    ///
+    /// Connections that died in the pool are found here and replaced: nothing has been done
+    /// yet, so trying the next one is always safe.
+    async fn open_tx(
+        &self,
+        begin: &'static str,
+        statement_timeout_ms: u64,
+    ) -> TxResult<Transaction<'static, Postgres>> {
+        let config = &self.config;
+        // `SET` takes no parameters. These are integers and a constant.
+        let statement = format!(
+            "{begin}; SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
+             SET LOCAL idle_in_transaction_session_timeout = {}; \
+             SET LOCAL trademaster.generation = '{ENGINE_GENERATION}'",
+            config.lock_timeout_ms,
+            statement_timeout_ms,
+            if statement_timeout_ms > config.statement_timeout_ms {
+                statement_timeout_ms.max(config.idle_in_transaction_timeout_ms)
+            } else {
+                config.idle_in_transaction_timeout_ms
+            },
+        );
+        let patience = StdDuration::from_millis(config.acquire_timeout_ms);
+        let deadline = Instant::now() + patience;
+        loop {
+            let (lost, pause) = match self.pool.acquire().await {
+                Ok(conn) => {
+                    let opening = Transaction::begin(conn, Some(statement.clone().into()));
+                    // Half the time, so that one silent connection leaves time for another one.
+                    match tokio::time::timeout(patience / 2, opening).await {
+                        Ok(Ok(tx)) => return Ok(tx),
+                        Ok(Err(err)) => (err, StdDuration::ZERO),
+                        Err(_) => (
+                            sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()),
+                            StdDuration::ZERO,
+                        ),
+                    }
+                }
+                // Not a stale connection: the server is away, for example restarting.
+                Err(err) => (err, RECONNECT_PAUSE),
+            };
+            if !is_connection_lost(&lost) || Instant::now() + pause >= deadline {
+                return Err(lost.into());
+            }
+            tracing::debug!(error = %lost, "replacing a dead database connection");
+            tokio::time::sleep(pause).await;
+        }
     }
 
     /// Resolves the current time inside a transaction that has just been granted a row lock.
@@ -328,6 +423,42 @@ impl PgEconomy {
         self.execute_with_retries_counted(op)
             .await
             .map(|(val, _)| val)
+    }
+
+    /// Like [`Self::execute_with_retries`] for a caller somebody is waiting for, see
+    /// [`Self::within_operation_timeout`].
+    pub(crate) async fn execute_promptly<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = TxResult<T>>,
+    {
+        self.within_operation_timeout(Box::pin(self.execute_with_retries(op)))
+            .await
+    }
+
+    /// Like [`Self::execute_with_retries`] for short background transactions, so that a worker
+    /// survives a server that stops answering. Leaves room for several statements that each
+    /// need all of their `statement_timeout`.
+    #[doc(hidden)]
+    pub async fn execute_in_background<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = TxResult<T>>,
+    {
+        let config = &self.config;
+        let limit = config
+            .player_operation_timeout_ms
+            .max(config.statement_timeout_ms.saturating_mul(4));
+        answered_within(limit, Box::pin(self.execute_with_retries(op))).await
+    }
+
+    /// Fails with [`EconomyError::Busy`] when `work` takes longer than
+    /// [`PgConfig::player_operation_timeout_ms`](crate::PgConfig::player_operation_timeout_ms).
+    pub(crate) async fn within_operation_timeout<T>(
+        &self,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        answered_within(self.config.player_operation_timeout_ms, work).await
     }
 
     /// Like [`Self::execute_with_retries`], also returning the number of retries performed.
@@ -416,17 +547,28 @@ impl PgEconomy {
         );
 
         let res = tracing::Instrument::instrument(
-            self.execute_with_retries_counted(|_| {
+            // Boxed because every future it is part of, the host's included, would contain it, and
+            // unoptimized builds copy those on the stack.
+            self.within_operation_timeout(Box::pin(self.execute_with_retries_counted(|_| {
                 let req_hash = req_hash.clone();
                 async move {
-                    let (mut tx, now) = self.begin_tx().await?;
-                    if let IdempotencyClaim::Replay(cached) = self
-                        .claim_idempotency::<T>(&mut tx, realm_id, idempotency_key, &req_hash, now)
-                        .await?
-                    {
-                        tx.commit().await?;
-                        return Ok((cached, None, true));
-                    }
+                    let mut tx = self
+                        .open_tx("BEGIN", self.config.statement_timeout_ms)
+                        .await?;
+                    let now = match &self.config.clock {
+                        ClockSource::PostgresServerTime => None,
+                        ClockSource::Injected(clock) => Some(clock.now()),
+                    };
+                    let claim = self
+                        .claim_key::<T>(&mut tx, realm_id, idempotency_key, &req_hash, now)
+                        .await?;
+                    let now = match claim {
+                        ControlFlow::Continue(now) => now,
+                        ControlFlow::Break(cached) => {
+                            tx.commit().await?;
+                            return Ok((cached, None, true));
+                        }
+                    };
 
                     let tx_id = TxId::new_v7(now);
                     let (mut tx, output) = body_ref(tx, now, tx_id, corr).await?;
@@ -435,7 +577,7 @@ impl PgEconomy {
                     tx.commit().await?;
                     Ok((output, Some(tx_id), false))
                 }
-            }),
+            }))),
             span,
         )
         .await;
@@ -468,7 +610,7 @@ impl PgEconomy {
                     duration_ms,
                     "player economy operation rejected"
                 );
-                self.log_rejection(
+                let logging = self.log_rejection(
                     realm_id,
                     corr,
                     Some(idempotency_key),
@@ -477,8 +619,18 @@ impl PgEconomy {
                     rej_entity_id.as_deref(),
                     op_name,
                     &err,
-                )
-                .await;
+                );
+                if err.is_retryable() {
+                    // The database may be unreachable, and the caller has waited long enough.
+                    if tokio::time::timeout(BUSY_LOG_TIMEOUT, logging)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(op = op_name, "could not record that the database is busy");
+                    }
+                } else {
+                    logging.await;
+                }
                 Err(err)
             }
         }
@@ -493,23 +645,53 @@ impl PgEconomy {
         request_hash: &str,
         now: DateTime<Utc>,
     ) -> TxResult<IdempotencyClaim<T>> {
+        let claim = self
+            .claim_key(tx, realm_id, key, request_hash, Some(now))
+            .await?;
+        Ok(match claim {
+            ControlFlow::Continue(_) => IdempotencyClaim::Owned,
+            ControlFlow::Break(cached) => IdempotencyClaim::Replay(cached),
+        })
+    }
+
+    /// Claims `key` at `now`, or at the start of `tx` by the server's clock. Continues with that
+    /// time, or breaks with the response of the transaction that completed the key before.
+    async fn claim_key<T: for<'de> Deserialize<'de>>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        realm_id: &RealmId,
+        key: &IdempotencyKey,
+        request_hash: &str,
+        now: Option<DateTime<Utc>>,
+    ) -> TxResult<ControlFlow<T, DateTime<Utc>>> {
         let insert_sql = self.sql(
             "INSERT INTO {{S}}.idempotency_keys \
              (realm_id, idempotency_key, request_hash, status, response_json, created_at, expires_at) \
-             VALUES ($1, $2, $3, 'in_progress', NULL, $4, $5) \
-             ON CONFLICT (realm_id, idempotency_key) DO NOTHING",
+             VALUES ($1, $2, $3, 'in_progress', NULL, COALESCE($4, NOW()), COALESCE($5, NOW() + $6)) \
+             ON CONFLICT (realm_id, idempotency_key) DO NOTHING \
+             RETURNING created_at",
         );
-        let res = stmt::query(&insert_sql)
+        let claimed_at: Option<DateTime<Utc>> = stmt::query_scalar(&insert_sql)
             .bind(realm_id.as_str())
             .bind(key.as_str())
             .bind(request_hash)
             .bind(now)
-            .bind(saturating_deadline(now, self.config.idempotency_ttl))
-            .execute(&mut **tx)
+            .bind(now.map(|now| saturating_deadline(now, self.config.idempotency_ttl)))
+            // As microseconds: an interval with days would follow the session time zone.
+            .bind(PgInterval {
+                months: 0,
+                days: 0,
+                microseconds: self
+                    .config
+                    .idempotency_ttl
+                    .num_microseconds()
+                    .unwrap_or(i64::MAX),
+            })
+            .fetch_optional(&mut **tx)
             .await?;
 
-        if res.rows_affected() == 1 {
-            return Ok(IdempotencyClaim::Owned);
+        if let Some(claimed_at) = claimed_at {
+            return Ok(ControlFlow::Continue(now.unwrap_or(claimed_at)));
         }
 
         // Another transaction already holds or committed this key; block via FOR SHARE until it finishes.
@@ -555,7 +737,7 @@ impl PgEconomy {
             serde_json::from_value(response_json).map_err(|e| EconomyError::Internal {
                 message: format!("failed to decode cached idempotency response: {e}"),
             })?;
-        Ok(IdempotencyClaim::Replay(decoded))
+        Ok(ControlFlow::Break(decoded))
     }
 
     /// Marks an owned idempotency key completed with its serialized response payload.
@@ -642,6 +824,41 @@ impl PgEconomy {
         })
     }
 
+    /// [`Self::ensure_subject_in_tx`] for two accounts, in one round trip when both are known.
+    pub(crate) async fn ensure_subject_pair_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        realm_id: &RealmId,
+        first: &AccountId,
+        second: &AccountId,
+        now: DateTime<Utc>,
+    ) -> TxResult<(SubjectId, SubjectId)> {
+        let known: Vec<(String, Uuid)> = stmt::query_as(&self.sql(
+            "SELECT external_account_id, subject_id FROM {{S}}.subject_identities \
+             WHERE realm_id = $1 AND external_account_id = ANY($2) \
+             FOR KEY SHARE",
+        ))
+        .bind(realm_id.as_str())
+        .bind([first.as_str(), second.as_str()])
+        .fetch_all(&mut **tx)
+        .await?;
+        let find = |account: &AccountId| {
+            known
+                .iter()
+                .find(|(id, _)| id == account.as_str())
+                .map(|(_, subject)| SubjectId::from_uuid(*subject))
+        };
+        let first = match find(first) {
+            Some(subject) => subject,
+            None => self.ensure_subject_in_tx(tx, realm_id, first, now).await?,
+        };
+        let second = match find(second) {
+            Some(subject) => subject,
+            None => self.ensure_subject_in_tx(tx, realm_id, second, now).await?,
+        };
+        Ok((first, second))
+    }
+
     /// Resolves `(realm_id, account_id)` to its opaque `SubjectId` without mutating state.
     pub(crate) async fn lookup_subject_in_tx(
         &self,
@@ -661,8 +878,8 @@ impl PgEconomy {
     }
 
     /// Logs a rejected attempt in its own transaction, after the rejected one rolled back
-    /// (best-effort, never masks the error), pseudonymizing the actor account to its opaque
-    /// `SubjectId`.
+    /// (best-effort, never masks the error, may miss the last moments before a database crash),
+    /// pseudonymizing the actor account to its opaque `SubjectId`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn log_rejection(
         &self,
@@ -676,8 +893,8 @@ impl PgEconomy {
         err: &EconomyError,
     ) {
         let logged = self
-            .execute_with_retries(|_| async move {
-                let (mut tx, now) = self.begin_tx().await?;
+            .execute_promptly(|_| async move {
+                let (mut tx, now) = self.begin_forgettable_tx().await?;
                 // May lock a trade, and trades are locked before identities.
                 let mut details = serde_json::to_value(err)
                     .unwrap_or_else(|_| json!({ "error": err.to_string() }));
@@ -734,58 +951,54 @@ impl PgEconomy {
         templates: &[&TemplateId],
     ) -> TxResult<()> {
         if check_trading {
-            self.pass_gate_in_tx(tx, realm_id, MarketGate::Trading)
+            self.enter_gate_in_tx(tx, realm_id, MarketGate::Trading)
                 .await?;
         }
-
-        if !accounts.is_empty() {
-            let ids: Vec<&str> = accounts.iter().map(|a| a.as_str()).collect();
-            let quarantined: Vec<(String, String)> = stmt::query_as(&self.sql(
-                "SELECT account_id, reason FROM {{S}}.quarantined_accounts \
-                 WHERE realm_id = $1 AND account_id = ANY($2)",
-            ))
-            .bind(realm_id.as_str())
-            .bind(&ids)
-            .fetch_all(&mut **tx)
-            .await?;
-            // Names the first one in the order the caller asked about.
-            if let Some((account_id, reason)) = ids
-                .iter()
-                .find_map(|id| quarantined.iter().find(|(found, _)| found == id))
-            {
-                return Err(TxFailure::Domain(EconomyError::AccountFrozen {
-                    account_id: account_id.clone(),
-                    reason: reason.clone(),
-                }));
-            }
+        if !check_trading && accounts.is_empty() && templates.is_empty() {
+            return Ok(());
         }
-
-        if !templates.is_empty() {
-            let unique_tmpls: Vec<&str> = templates
-                .iter()
-                .map(|t| t.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let t_sql = self.sql(
-                "SELECT template_id FROM {{S}}.template_rules \
-                 WHERE realm_id = $1 AND template_id = ANY($2) AND frozen = TRUE \
-                 ORDER BY template_id ASC LIMIT 1",
-            );
-            if let Some(row) = stmt::query(&t_sql)
-                .bind(realm_id.as_str())
-                .bind(&unique_tmpls)
-                .fetch_optional(&mut **tx)
-                .await?
-            {
-                let tmpl: String = row.try_get("template_id")?;
-                return Err(TxFailure::Domain(EconomyError::CircuitBreakerActive {
-                    scope: format!("template:{tmpl}"),
-                    reason: "template is frozen".to_string(),
-                }));
-            }
+        let ids: Vec<&str> = accounts.iter().map(|a| a.as_str()).collect();
+        let templates: Vec<&str> = templates.iter().map(|t| t.as_str()).collect();
+        // Must not be combined with entering the gate: this statement has to see what a pause
+        // that was waited for there has committed.
+        let blocks: Vec<(String, String, String)> = stmt::query_as(&self.sql(
+            "SELECT 'trading' AS kind, '' AS id, trading_paused_reason AS reason \
+             FROM {{S}}.circuit_breakers \
+             WHERE realm_id = $1 AND $2 AND trading_paused_reason IS NOT NULL \
+             UNION ALL \
+             SELECT 'account', account_id, reason FROM {{S}}.quarantined_accounts \
+             WHERE realm_id = $1 AND account_id = ANY($3) \
+             UNION ALL \
+             SELECT 'template', template_id, '' FROM {{S}}.template_rules \
+             WHERE realm_id = $1 AND template_id = ANY($4) AND frozen",
+        ))
+        .bind(realm_id.as_str())
+        .bind(check_trading)
+        .bind(&ids)
+        .bind(&templates)
+        .fetch_all(&mut **tx)
+        .await?;
+        if blocks.is_empty() {
+            return Ok(());
         }
-
+        let find = |kind: &str, id: &str| blocks.iter().find(|(k, i, _)| k == kind && i == id);
+        if let Some((_, _, reason)) = find("trading", "") {
+            return Err(gate_closed(MarketGate::Trading, reason));
+        }
+        // Names the first one in the order the caller asked about.
+        if let Some((_, account_id, reason)) = ids.iter().find_map(|id| find("account", id)) {
+            return Err(TxFailure::Domain(EconomyError::AccountFrozen {
+                account_id: account_id.clone(),
+                reason: reason.clone(),
+            }));
+        }
+        let frozen = blocks.iter().filter(|(kind, _, _)| kind == "template");
+        if let Some((_, template, _)) = frozen.min_by_key(|(_, id, _)| id) {
+            return Err(TxFailure::Domain(EconomyError::CircuitBreakerActive {
+                scope: format!("template:{template}"),
+                reason: "template is frozen".to_string(),
+            }));
+        }
         Ok(())
     }
 
@@ -800,11 +1013,22 @@ impl PgEconomy {
         realm_id: &RealmId,
         gate: MarketGate,
     ) -> TxResult<()> {
-        stmt::query("SELECT pg_advisory_xact_lock_shared($1)")
+        self.enter_gate_in_tx(tx, realm_id, gate).await?;
+        self.check_gate_in_tx(tx, realm_id, gate).await
+    }
+
+    /// Keeps `gate` as it is until `tx` ends. A later statement has to check whether it is open.
+    async fn enter_gate_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        realm_id: &RealmId,
+        gate: MarketGate,
+    ) -> TxResult<()> {
+        stmt::query(&self.sql("SELECT pg_advisory_xact_lock_shared($1)"))
             .bind(self.gate_key(realm_id, gate))
             .execute(&mut **tx)
             .await?;
-        self.check_gate_in_tx(tx, realm_id, gate).await
+        Ok(())
     }
 
     /// Like [`Self::pass_gate_in_tx`] for background work: returns `false` instead of failing or
@@ -849,10 +1073,7 @@ impl PgEconomy {
             .fetch_optional(&mut **tx)
             .await?;
         match reason.flatten() {
-            Some(reason) => Err(TxFailure::Domain(EconomyError::CircuitBreakerActive {
-                scope: gate.scope().to_string(),
-                reason,
-            })),
+            Some(reason) => Err(gate_closed(gate, &reason)),
             None => Ok(()),
         }
     }
@@ -1123,7 +1344,9 @@ impl PgEconomy {
         Ok(())
     }
 
-    /// Ensures a currency account row exists (`ON CONFLICT DO NOTHING`) without locking existing rows.
+    /// Ensures a currency account row exists without locking or waiting for existing rows.
+    /// (`ON CONFLICT DO NOTHING` alone waits for whoever is changing the balance of the row, so
+    /// everyone paying a popular account would queue here once more, outside the lock order.)
     /// `owner_key` must be an opaque `SubjectId` UUID string for players, or `"system"` / `"escrow"`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ensure_currency_account_in_tx(
@@ -1141,7 +1364,9 @@ impl PgEconomy {
         let sql = self.sql(
             "INSERT INTO {{S}}.currency_accounts \
              (account_key, realm_id, account_id, character_id, currency_id, bucket, expires_at, balance, allow_negative, version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, 1) \
+             SELECT $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::TEXT, $6::TEXT, $7::TIMESTAMPTZ, 0, \
+                    $8::BOOLEAN, 1 \
+             WHERE NOT EXISTS (SELECT 1 FROM {{S}}.currency_accounts WHERE account_key = $1) \
              ON CONFLICT (account_key) DO NOTHING",
         );
         stmt::query(&sql)
@@ -1155,6 +1380,50 @@ impl PgEconomy {
             .bind(allow_negative)
             .execute(&mut **tx)
             .await?;
+        Ok(())
+    }
+
+    /// [`Self::ensure_currency_account_in_tx`] for several buckets of one wallet at once.
+    pub(crate) async fn ensure_wallet_buckets_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        realm_id: &RealmId,
+        owner_key: &str,
+        character_id: Option<&CharacterId>,
+        currency_id: &CurrencyId,
+        buckets: &[(CurrencyBucket, Option<DateTime<Utc>>)],
+    ) -> TxResult<()> {
+        let keys: Vec<String> = buckets
+            .iter()
+            .map(|(bucket, expires_at)| {
+                player_currency_account_key(
+                    realm_id,
+                    owner_key,
+                    character_id,
+                    currency_id,
+                    *bucket,
+                    *expires_at,
+                )
+            })
+            .collect();
+        stmt::query(&self.sql(
+            "INSERT INTO {{S}}.currency_accounts \
+             (account_key, realm_id, account_id, character_id, currency_id, bucket, expires_at, balance, allow_negative, version) \
+             SELECT n.key, $1, $2, $3, $4, n.bucket, n.expires_at, 0, FALSE, 1 \
+             FROM UNNEST($5::TEXT[], $6::TEXT[], $7::TIMESTAMPTZ[]) AS n(key, bucket, expires_at) \
+             WHERE NOT EXISTS (SELECT 1 FROM {{S}}.currency_accounts a WHERE a.account_key = n.key) \
+             ORDER BY n.key \
+             ON CONFLICT (account_key) DO NOTHING",
+        ))
+        .bind(realm_id.as_str())
+        .bind(owner_key)
+        .bind(character_id.map(CharacterId::as_str))
+        .bind(currency_id.as_str())
+        .bind(&keys)
+        .bind(buckets.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>())
+        .bind(buckets.iter().map(|(_, e)| *e).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -1380,7 +1649,8 @@ impl PgEconomy {
             }
         }
 
-        let mut updates: Vec<(String, i64)> = Vec::with_capacity(net.len());
+        let mut changed: Vec<&str> = Vec::with_capacity(net.len());
+        let mut balances: Vec<i64> = Vec::with_capacity(net.len());
         for (key, delta) in &net {
             let acc = locked.get(key).ok_or_else(|| EconomyError::NotFound {
                 entity_type: "currency_account".to_string(),
@@ -1395,40 +1665,48 @@ impl PgEconomy {
                     available: acc.balance,
                 }));
             }
-            updates.push((key.clone(), next_bal));
+            changed.push(key);
+            balances.push(next_bal);
         }
 
-        let upd_sql = self.sql(
-            "UPDATE {{S}}.currency_accounts SET balance = $2, version = version + 1 WHERE account_key = $1",
-        );
-        for (key, next_bal) in updates {
-            stmt::query(&upd_sql)
-                .bind(key)
-                .bind(next_bal)
-                .execute(&mut **tx)
-                .await?;
-        }
-
-        let entry_sql = self.sql(
-            "INSERT INTO {{S}}.ledger_entries \
-             (entry_id, occurred_at, tx_id, realm_id, currency_id, account_key, delta) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        );
+        let mut entry_ids: Vec<Uuid> = Vec::new();
+        let mut currencies: Vec<&str> = Vec::new();
+        let mut keys: Vec<&str> = Vec::new();
+        let mut deltas: Vec<i64> = Vec::new();
         for (currency_id, postings) in batches {
             for leg in postings {
-                let entry_id = EntryId::new_v7(now);
-                stmt::query(&entry_sql)
-                    .bind(entry_id.as_uuid())
-                    .bind(now)
-                    .bind(tx_id.as_uuid())
-                    .bind(realm_id.as_str())
-                    .bind(currency_id.as_str())
-                    .bind(&leg.account_key)
-                    .bind(leg.delta)
-                    .execute(&mut **tx)
-                    .await?;
+                entry_ids.push(EntryId::new_v7(now).as_uuid());
+                currencies.push(currency_id.as_str());
+                keys.push(&leg.account_key);
+                deltas.push(leg.delta);
             }
         }
+        // One statement, because everyone else who needs these accounts is waiting. The rows
+        // are locked already, so the order in which they are updated does not matter.
+        stmt::query(&self.sql(
+            "WITH moved AS ( \
+                 UPDATE {{S}}.currency_accounts a SET balance = n.balance, version = a.version + 1 \
+                 FROM UNNEST($1::TEXT[], $2::BIGINT[]) AS n(account_key, balance) \
+                 WHERE a.account_key = n.account_key \
+             ) \
+             INSERT INTO {{S}}.ledger_entries \
+                 (entry_id, occurred_at, tx_id, realm_id, currency_id, account_key, delta) \
+             SELECT e.entry_id, $3, $4, $5, e.currency_id, e.account_key, e.delta \
+             FROM UNNEST($6::UUID[], $7::TEXT[], $8::TEXT[], $9::BIGINT[]) \
+                 WITH ORDINALITY AS e(entry_id, currency_id, account_key, delta, position) \
+             ORDER BY e.position",
+        ))
+        .bind(&changed)
+        .bind(&balances)
+        .bind(now)
+        .bind(tx_id.as_uuid())
+        .bind(realm_id.as_str())
+        .bind(&entry_ids)
+        .bind(&currencies)
+        .bind(&keys)
+        .bind(&deltas)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -1517,63 +1795,6 @@ impl PgEconomy {
         now: DateTime<Utc>,
     ) -> TxResult<EventId> {
         let event_id = EventId::new_v7(now);
-        let ev_sql = self.sql(
-            "INSERT INTO {{S}}.economy_event_log \
-             (event_id, occurred_at, realm_id, tx_id, correlation_id, causation_id, idempotency_key, \
-              actor_account_id, actor_character_id, source, server_node_id, event_type, reason_code, \
-              state_before, state_after) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
-        );
-        stmt::query(&ev_sql)
-            .bind(event_id.as_uuid())
-            .bind(now)
-            .bind(realm_id.as_str())
-            .bind(tx_id.as_uuid())
-            .bind(correlation_id.as_uuid())
-            .bind(causation_id.map(EventId::as_uuid))
-            .bind(idempotency_key.map(IdempotencyKey::as_str))
-            .bind(actor_ref)
-            .bind(actor_character_id.map(CharacterId::as_str))
-            .bind(source.as_str())
-            .bind(self.config.server_node_id.as_deref())
-            .bind(event_type.as_str())
-            .bind(reason_code)
-            .bind(&state_before)
-            .bind(&state_after)
-            .execute(&mut **tx)
-            .await?;
-
-        // Deduplicate & sort entity refs before upserting realm-scoped entity_activity_bounds.
-        let sorted_refs: BTreeSet<&EntityRef> = entity_refs.iter().collect();
-        let ref_sql = self.sql(
-            "INSERT INTO {{S}}.event_entity_refs (realm_id, entity_type, entity_id, occurred_at, event_id) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        );
-        let bounds_sql = self.sql(
-            "INSERT INTO {{S}}.entity_activity_bounds (realm_id, entity_type, entity_id, first_seen_at, last_seen_at) \
-             VALUES ($1, $2, $3, $4, $4) \
-             ON CONFLICT (realm_id, entity_type, entity_id) DO UPDATE \
-             SET first_seen_at = LEAST({{S}}.entity_activity_bounds.first_seen_at, EXCLUDED.first_seen_at), \
-                 last_seen_at  = GREATEST({{S}}.entity_activity_bounds.last_seen_at, EXCLUDED.last_seen_at)",
-        );
-        for er in &sorted_refs {
-            stmt::query(&ref_sql)
-                .bind(realm_id.as_str())
-                .bind(er.entity_type.as_str())
-                .bind(&er.entity_id)
-                .bind(now)
-                .bind(event_id.as_uuid())
-                .execute(&mut **tx)
-                .await?;
-            stmt::query(&bounds_sql)
-                .bind(realm_id.as_str())
-                .bind(er.entity_type.as_str())
-                .bind(&er.entity_id)
-                .bind(now)
-                .execute(&mut **tx)
-                .await?;
-        }
-
         let primary = entity_refs.first();
         let agg_type = primary.map_or(EntityType::Account, |r| r.entity_type);
         let agg_id = primary.map_or_else(
@@ -1590,22 +1811,65 @@ impl PgEconomy {
             "state_after": state_after,
             "reason_code": reason_code,
         });
-        let outbox_sql = self.sql(
-            "INSERT INTO {{S}}.outbox_events \
-             (outbox_id, schema_version, occurred_at, realm_id, event_type, aggregate_type, aggregate_id, payload) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        );
-        stmt::query(&outbox_sql)
-            .bind(outbox_id.as_uuid())
-            .bind(OUTBOX_SCHEMA_VERSION)
-            .bind(now)
-            .bind(realm_id.as_str())
-            .bind(event_type.as_str())
-            .bind(agg_type.as_str())
-            .bind(agg_id)
-            .bind(payload)
-            .execute(&mut **tx)
-            .await?;
+        // Every transaction locks the activity bounds of its entities in this order.
+        let sorted_refs: BTreeSet<&EntityRef> = entity_refs.iter().collect();
+        let (ref_types, ref_ids): (Vec<&str>, Vec<&str>) = sorted_refs
+            .iter()
+            .map(|r| (r.entity_type.as_str(), r.entity_id.as_str()))
+            .unzip();
+        // One statement: transactions get here holding locks others are waiting for.
+        stmt::query(&self.sql(
+            "WITH logged AS ( \
+                 INSERT INTO {{S}}.economy_event_log \
+                     (event_id, occurred_at, realm_id, tx_id, correlation_id, causation_id, idempotency_key, \
+                      actor_account_id, actor_character_id, source, server_node_id, event_type, reason_code, \
+                      state_before, state_after) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             ), refs AS MATERIALIZED ( \
+                 SELECT * FROM UNNEST($16::TEXT[], $17::TEXT[]) \
+                     WITH ORDINALITY AS r(entity_type, entity_id, position) \
+             ), referenced AS ( \
+                 INSERT INTO {{S}}.event_entity_refs \
+                     (realm_id, entity_type, entity_id, occurred_at, event_id) \
+                 SELECT $3, entity_type, entity_id, $2, $1 FROM refs \
+                 ON CONFLICT DO NOTHING \
+             ), bounds AS ( \
+                 INSERT INTO {{S}}.entity_activity_bounds AS b \
+                     (realm_id, entity_type, entity_id, first_seen_at, last_seen_at) \
+                 SELECT $3, entity_type, entity_id, $2, $2 FROM refs ORDER BY position \
+                 ON CONFLICT (realm_id, entity_type, entity_id) DO UPDATE \
+                 SET first_seen_at = LEAST(b.first_seen_at, EXCLUDED.first_seen_at), \
+                     last_seen_at = GREATEST(b.last_seen_at, EXCLUDED.last_seen_at) \
+             ) \
+             INSERT INTO {{S}}.outbox_events \
+                 (outbox_id, schema_version, occurred_at, realm_id, event_type, aggregate_type, \
+                  aggregate_id, payload) \
+             VALUES ($18, $19, $2, $3, $12, $20, $21, $22)",
+        ))
+        .bind(event_id.as_uuid())
+        .bind(now)
+        .bind(realm_id.as_str())
+        .bind(tx_id.as_uuid())
+        .bind(correlation_id.as_uuid())
+        .bind(causation_id.map(EventId::as_uuid))
+        .bind(idempotency_key.map(IdempotencyKey::as_str))
+        .bind(actor_ref)
+        .bind(actor_character_id.map(CharacterId::as_str))
+        .bind(source.as_str())
+        .bind(self.config.server_node_id.as_deref())
+        .bind(event_type.as_str())
+        .bind(reason_code)
+        .bind(&state_before)
+        .bind(&state_after)
+        .bind(&ref_types)
+        .bind(&ref_ids)
+        .bind(outbox_id.as_uuid())
+        .bind(OUTBOX_SCHEMA_VERSION)
+        .bind(agg_type.as_str())
+        .bind(agg_id)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await?;
 
         Ok(event_id)
     }
@@ -1846,6 +2110,25 @@ impl PgEconomy {
 
         Ok(updated)
     }
+}
+
+/// The server's own timeouts do not help when it lost power or the network between was cut:
+/// nothing says so, and an answer would be awaited forever.
+async fn answered_within<T>(limit_ms: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(StdDuration::from_millis(limit_ms), work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(EconomyError::Busy {
+                message: format!("no answer from the database within {limit_ms} ms"),
+            })
+        })
+}
+
+fn gate_closed(gate: MarketGate, reason: &str) -> TxFailure {
+    TxFailure::Domain(EconomyError::CircuitBreakerActive {
+        scope: gate.scope().to_string(),
+        reason: reason.to_string(),
+    })
 }
 
 pub(crate) fn decode_item_row(row: &sqlx::postgres::PgRow) -> TxResult<ItemInstance> {

@@ -36,10 +36,45 @@ pub fn is_statement_timeout(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("57014"))
 }
 
+/// Returns `true` when the connection is gone or the server is not accepting work: it crashed,
+/// is restarting, ended the session, or cannot be reached.
+///
+/// Whether a transaction that was being committed took effect is unknown then. Repeating the
+/// operation with its idempotency key finds out and never applies it twice.
+pub fn is_connection_lost(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) => true,
+        // How the driver reports that the connection was closed before the server answered at
+        // all, as a load balancer or port forwarder does while the server behind it restarts.
+        sqlx::Error::Protocol(message) => {
+            message.contains("unexpected response from SSLRequest: 0x00")
+        }
+        // A handshake that was cut short, as opposed to a certificate that was refused.
+        sqlx::Error::Tls(err) => err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() != std::io::ErrorKind::InvalidData),
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
+            // Connection exceptions, which PgBouncer also uses for its own failures.
+            code.starts_with("08")
+                || matches!(
+                    code.as_ref(),
+                    // Shutdown by an operator, a crash, still starting, idle session.
+                    "57P01" | "57P02" | "57P03" | "57P05"
+                    // Session ended because its transaction was idle or open for too long.
+                    | "25P03" | "25P04"
+                    // Too many connections; statement completion unknown.
+                    | "53300" | "40003"
+                )
+        }),
+        _ => false,
+    }
+}
+
 /// Converts a [`sqlx::Error`] into an [`EconomyError`].
 ///
 /// Contention (lock or statement timeout, serialization failure, deadlock, pool exhaustion)
-/// becomes [`EconomyError::Busy`]; the transaction was rolled back and may be retried.
+/// becomes [`EconomyError::Busy`]; the transaction was rolled back and may be retried. So does
+/// losing the connection, see [`is_connection_lost`].
 pub fn map_sqlx_error(err: sqlx::Error) -> EconomyError {
     match &err {
         sqlx::Error::PoolTimedOut => {
@@ -64,6 +99,11 @@ pub fn map_sqlx_error(err: sqlx::Error) -> EconomyError {
             _ => {}
         },
         _ => {}
+    }
+    if is_connection_lost(&err) {
+        return EconomyError::Busy {
+            message: format!("lost the database connection: {err}"),
+        };
     }
     EconomyError::Internal {
         message: format!("database error: {err}"),

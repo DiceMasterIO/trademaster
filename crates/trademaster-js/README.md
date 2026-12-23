@@ -42,8 +42,8 @@ half-written.
 ## Errors
 
 Every failure is a `TradeMasterError` with `code`, `details` and `retryable`. `Busy` (a lock or
-statement timeout, or exhausted retries) is the only retryable one; repeat the call with the same
-idempotency key. Request objects and option objects refuse unknown keys.
+statement timeout, exhausted retries, or a lost database connection) is the only retryable one;
+repeat the call with the same idempotency key. Request objects and option objects refuse unknown keys.
 
 Strings with lone surrogates are refused, because they would otherwise be stored as `U+FFFD`
 and could merge two accounts or idempotency keys.

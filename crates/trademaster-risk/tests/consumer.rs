@@ -8,7 +8,7 @@ mod support;
 use common::*;
 use std::time::Duration as StdDuration;
 use support::*;
-use trademaster_risk::{RiskConfig, RiskEngine};
+use trademaster_risk::{ContextTags, RiskConfig, RiskEngine};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trade_that_commits_late_is_still_evaluated() {
@@ -814,5 +814,33 @@ async fn a_batch_the_database_cuts_short_says_so_and_loses_nothing() {
     assert!(rest.interrupted_by.is_none());
     assert_eq!(rest.flags.len(), 1);
     assert_eq!(rest.flags[0].rule_ids, ["P2P_PURE_CURRENCY"]);
+    drop_schema(&econ).await;
+}
+
+/// Evaluation is strictly in order, so on many replicas all but one would only queue up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_steps_aside_while_another_one_is_at_work() {
+    let url = require_db!();
+    let econ = migrated(&url, config("aside")).await;
+    let engine = risk(&econ);
+    grant(&econ, "a", 200_000).await.unwrap();
+    engine.poll_outbox("c", 500).await.unwrap();
+    transfer(&econ, "a", "b", 60_000).await.unwrap();
+    settle(&econ).await;
+
+    let mut other = econ.pool().begin().await.unwrap();
+    stmt::query(&econ.sql("SELECT 1 FROM {{S}}.outbox_consumers FOR UPDATE"))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let poll = engine
+        .poll_outbox_fallible("c", 500, |_, _| Ok::<_, String>(ContextTags::default()))
+        .await
+        .unwrap();
+    assert_eq!(poll.evaluated, 0);
+    assert!(poll.interrupted_by.is_none(), "{:?}", poll.interrupted_by);
+
+    other.rollback().await.unwrap();
+    assert_eq!(drain(&econ, &engine, "c").await.len(), 1);
     drop_schema(&econ).await;
 }

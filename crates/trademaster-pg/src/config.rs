@@ -27,6 +27,16 @@ pub struct PgConfig {
     pub schema: String,
     /// Maximum pool connections when connecting via `PgEconomy::connect`.
     pub max_connections: u32,
+    /// Connections `PgEconomy::connect` keeps open even when idle.
+    pub min_connections: u32,
+    /// How long an operation waits for a pooled connection, in milliseconds, before it fails
+    /// with `Busy`.
+    pub acquire_timeout_ms: u64,
+    /// Closes pooled connections that were unused for this many milliseconds.
+    pub idle_connection_timeout_ms: u64,
+    /// Replaces pooled connections after this many milliseconds, so that load spreads again
+    /// after a failover or when servers are added behind a load balancer.
+    pub max_connection_lifetime_ms: u64,
     /// Sends every statement unnamed and disables client-side prepared statement caching, so
     /// connections may go through a transaction pooler such as PgBouncer.
     pub pgbouncer_transaction_pooling: bool,
@@ -34,6 +44,15 @@ pub struct PgConfig {
     pub lock_timeout_ms: u64,
     /// Per-transaction `SET LOCAL statement_timeout` in milliseconds.
     pub statement_timeout_ms: u64,
+    /// Per-transaction `SET LOCAL idle_in_transaction_session_timeout` in milliseconds. Bounds
+    /// how long a game server that lost power or network can keep rows locked, and so also how
+    /// long a commit hook may take between two statements. Maintenance work uses its statement
+    /// timeout when that is longer.
+    pub idle_in_transaction_timeout_ms: u64,
+    /// Longest time in milliseconds a player operation, currency grant, mint, or burn takes
+    /// before it fails with `Busy`, whatever happened to the server or the network. Covers
+    /// waiting for a connection, retries, and hooks.
+    pub player_operation_timeout_ms: u64,
     /// Per-transaction `SET LOCAL statement_timeout` in milliseconds for maintenance work
     /// (migrations, partition creation, retention pruning, full audits).
     pub maintenance_statement_timeout_ms: u64,
@@ -76,9 +95,15 @@ impl Default for PgConfig {
         Self {
             schema: "ledger".to_string(),
             max_connections: 32,
+            min_connections: 0,
+            acquire_timeout_ms: 10_000,
+            idle_connection_timeout_ms: 10 * 60 * 1_000,
+            max_connection_lifetime_ms: 30 * 60 * 1_000,
             pgbouncer_transaction_pooling: true,
             lock_timeout_ms: 5_000,
             statement_timeout_ms: 15_000,
+            idle_in_transaction_timeout_ms: 15_000,
+            player_operation_timeout_ms: 20_000,
             maintenance_statement_timeout_ms: 30 * 60 * 1_000,
             max_transient_retries: 6,
             retry_base_backoff_ms: 15,
@@ -124,9 +149,35 @@ impl PgConfig {
             payout_screening: &self.payout_screening,
         }
         .validate()?;
+        if self.max_connections == 0 {
+            return Err(invalid("max_connections", "must be at least 1"));
+        }
+        if self.min_connections > self.max_connections {
+            return Err(invalid(
+                "min_connections",
+                "must not be larger than max_connections",
+            ));
+        }
         for (field, value) in [
             ("lock_timeout_ms", self.lock_timeout_ms),
             ("statement_timeout_ms", self.statement_timeout_ms),
+            (
+                "idle_in_transaction_timeout_ms",
+                self.idle_in_transaction_timeout_ms,
+            ),
+            (
+                "player_operation_timeout_ms",
+                self.player_operation_timeout_ms,
+            ),
+            ("acquire_timeout_ms", self.acquire_timeout_ms),
+            (
+                "idle_connection_timeout_ms",
+                self.idle_connection_timeout_ms,
+            ),
+            (
+                "max_connection_lifetime_ms",
+                self.max_connection_lifetime_ms,
+            ),
             (
                 "maintenance_statement_timeout_ms",
                 self.maintenance_statement_timeout_ms,

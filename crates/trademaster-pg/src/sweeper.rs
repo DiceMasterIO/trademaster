@@ -484,7 +484,7 @@ impl SweeperOps<'_> {
                 let row = &row;
                 let outcome = self
                     .engine
-                    .execute_with_retries(|_| self.complete_row(step, row, corr))
+                    .execute_in_background(|_| self.complete_row(step, row, corr))
                     .await;
                 match outcome {
                     Ok(true) => report.completed += 1,
@@ -522,7 +522,7 @@ impl SweeperOps<'_> {
         );
         let sql = &sql;
         self.engine
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, now) = self.engine.begin_read_tx().await?;
                 let rows = stmt::query(sql)
                     .bind(now)

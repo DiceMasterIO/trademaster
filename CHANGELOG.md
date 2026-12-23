@@ -63,6 +63,9 @@ CLI:
 - Schema v3 (`0003_foundation`): escaped currency account keys with an alias table for historic ledger rows, commit-ordered outbox consumption, retention indexes, and `engine_secrets`. Wallets whose old key was ambiguous are listed in `currency_account_key_aliases` (`possibly_shared`).
 - `economy.outbox()` consumer API with `register`, `poll`, `ack`, and `unregister`. The database records which server issued the cursors (`outbox_origin`), so a dump restored into another server redelivers events instead of skipping new ones.
 - Hooks can run again when a transaction is repeated; this is now documented, and a missing partition is created before the hook runs.
+- A lost database connection, a restarting server and a server that stops answering are `Busy` too (were `Internal`, or waited forever). Repeating the call with its idempotency key finds out whether it had taken effect and never applies it twice. Dead pooled connections are replaced without an error, and a short absence of the server is bridged.
+- `PgConfig` has `min_connections`, `acquire_timeout_ms` (10 seconds; was 30), `idle_connection_timeout_ms`, `max_connection_lifetime_ms`, `idle_in_transaction_timeout_ms` (15 seconds) and `player_operation_timeout_ms` (20 seconds). The last two also limit commit hooks. Python and Node.js have them as connect options.
+- `trademaster-loadtest` and `docs/load-testing.md`.
 - `EconomyError::Busy` and `EconomyError::is_retryable()` for lock and statement timeouts, exhausted transient retries, and connection pool exhaustion (previously `Internal`). Python: `BusyError`.
 - Retention pruning of `rejected_attempts`, `outbox_events`, and empty escrow accounts of closed trades and listings.
 - `PgConfig`: `maintenance_statement_timeout_ms`, `max_trade_ttl`, `max_auction_duration`, `auction_payout_review_window`, `payout_screening`, and retention durations.
@@ -97,6 +100,8 @@ CLI:
 - PostgreSQL 15 is supported alongside 18.
 
 ### Changed
+- Operations need far fewer round trips to the database. A currency transfer takes 24 instead of 46 with unnamed statements and 14 instead of 27 with prepared ones.
+- Risk workers that share a consumer id step aside instead of queueing for the same event, so more of them no longer slow each other down. Evaluations that raise nothing, and the log of rejected attempts, commit without waiting for the disk (`synchronous_commit = off` for that transaction). After a crash of PostgreSQL such events are evaluated again, and the last moments of `rejected_attempts` can be missing.
 - Risk flags and their timeline events carry the time they were raised, not that of the event.
 - A critical auction sale quarantines only the buyer automatically, no longer the seller, whose payout is held instead.
 - `PAIR_STRUCTURING` no longer counts auction purchases, so structuring disguised as such is caught only by the price rules (`AH_ORDERBOOK_SKIP`, `AH_FAST_OUTLIER`), and only members of a wash cycle that passed the money on without getting anything for it are quarantined automatically. A mule paying out through an auction is flagged but not frozen.

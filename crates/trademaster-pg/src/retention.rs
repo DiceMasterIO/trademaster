@@ -1,7 +1,7 @@
 //! Pruning of short-retention rows in independently committed batches.
 
 use crate::PgEconomy;
-use crate::internal::TxResult;
+use crate::internal::{TxFailure, TxResult};
 use crate::migrate::advisory_lock_key;
 use crate::stmt::{self, SqlText};
 use chrono::{DateTime, Utc};
@@ -167,9 +167,9 @@ impl PgEconomy {
             .bind(cutoff)
             .bind(PRUNE_BATCH)
             .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        tx.commit().await?;
-        Ok(deleted)
+            .await
+            .map(|done| done.rows_affected())
+            .map_err(TxFailure::from);
+        Self::finish_tx(tx, deleted).await
     }
 }

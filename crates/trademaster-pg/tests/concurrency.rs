@@ -447,8 +447,10 @@ async fn confirm_vs_expire_race_and_bait_and_switch_and_forensic_debug_timeline(
     });
 
     let commit_res = commit_task.await.unwrap();
-    let swept = sweep_task.await.unwrap().unwrap();
+    let mut swept = sweep_task.await.unwrap().unwrap();
     assert!(commit_res.is_err(), "expired trade must not commit");
+    // A sweep skips a trade that is locked, here by the commit, and leaves it to the next one.
+    swept += econ.sweeper().sweep_expired_trades(50).await.unwrap();
     assert_eq!(swept, 1, "sweeper must expire overdue trade");
 
     // Sword is unlocked and still owned by Alice; Bob's 500 gold is fully refunded!

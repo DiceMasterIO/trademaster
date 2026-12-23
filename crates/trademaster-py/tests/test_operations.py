@@ -290,12 +290,24 @@ class TestPgOperations(Scenarios, unittest.TestCase):
             rejected_attempt_retention_secs=60,
             outbox_retention_secs=60,
             closed_escrow_retention_secs=0,
+            min_connections=1,
+            acquire_timeout_ms=5_000,
+            idle_connection_timeout_ms=60_000,
+            max_connection_lifetime_ms=600_000,
+            idle_in_transaction_timeout_ms=10_000,
+            player_operation_timeout_ms=20_000,
         )
         for name, value in (
             ("maintenance_statement_timeout_ms", 0),
             ("rejected_attempt_retention_secs", 0),
             ("outbox_retention_secs", -5),
             ("closed_escrow_retention_secs", -5),
+            ("min_connections", 17),
+            ("acquire_timeout_ms", 0),
+            ("idle_connection_timeout_ms", 0),
+            ("max_connection_lifetime_ms", 0),
+            ("idle_in_transaction_timeout_ms", 0),
+            ("player_operation_timeout_ms", 0),
         ):
             with self.subTest(option=name):
                 with self.assertRaises(tm.InvalidInputError):

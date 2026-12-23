@@ -47,7 +47,7 @@ pub struct PyPgEconomy {
 impl PyPgEconomy {
     /// Connects to PostgreSQL. Options left as `None` keep the engine's defaults.
     #[staticmethod]
-    #[pyo3(signature = (database_url, schema="ledger", max_connections=16, pgbouncer_transaction_pooling=true, *, lock_timeout_ms=None, statement_timeout_ms=None, max_transient_retries=None, retry_base_backoff_ms=None, max_open_trades_per_character=None, max_active_listings_per_account=None, idempotency_ttl_secs=None, prepared_token_ttl_secs=None, default_trade_receive_container=None, server_node_id=None, maintenance_statement_timeout_ms=None, max_trade_ttl_secs=None, max_auction_duration_secs=None, auction_payout_review_window_secs=None, payout_screening=None, rejected_attempt_retention_secs=None, outbox_retention_secs=None, closed_escrow_retention_secs=None))]
+    #[pyo3(signature = (database_url, schema="ledger", max_connections=16, pgbouncer_transaction_pooling=true, *, lock_timeout_ms=None, statement_timeout_ms=None, max_transient_retries=None, retry_base_backoff_ms=None, max_open_trades_per_character=None, max_active_listings_per_account=None, idempotency_ttl_secs=None, prepared_token_ttl_secs=None, default_trade_receive_container=None, server_node_id=None, maintenance_statement_timeout_ms=None, max_trade_ttl_secs=None, max_auction_duration_secs=None, auction_payout_review_window_secs=None, payout_screening=None, rejected_attempt_retention_secs=None, outbox_retention_secs=None, closed_escrow_retention_secs=None, min_connections=None, acquire_timeout_ms=None, idle_connection_timeout_ms=None, max_connection_lifetime_ms=None, idle_in_transaction_timeout_ms=None, player_operation_timeout_ms=None))]
     #[allow(clippy::too_many_arguments)]
     fn connect(
         py: Python<'_>,
@@ -83,6 +83,17 @@ impl PyPgEconomy {
         #[pyo3(from_py_with = arg::outbox_retention_secs)] outbox_retention_secs: Option<i64>,
         #[pyo3(from_py_with = arg::closed_escrow_retention_secs)]
         closed_escrow_retention_secs: Option<i64>,
+        #[pyo3(from_py_with = arg::min_connections)] min_connections: Option<i64>,
+        #[pyo3(from_py_with = arg::acquire_timeout_ms)] acquire_timeout_ms: Option<i64>,
+        #[pyo3(from_py_with = arg::idle_connection_timeout_ms)] idle_connection_timeout_ms: Option<
+            i64,
+        >,
+        #[pyo3(from_py_with = arg::max_connection_lifetime_ms)] max_connection_lifetime_ms: Option<
+            i64,
+        >,
+        #[pyo3(from_py_with = arg::idle_in_transaction_timeout_ms)] idle_in_transaction_timeout_ms: Option<i64>,
+        #[pyo3(from_py_with = arg::player_operation_timeout_ms)]
+        player_operation_timeout_ms: Option<i64>,
     ) -> PyResult<Self> {
         guard(|| {
             const MAX_MS: i64 = i32::MAX as i64;
@@ -151,6 +162,41 @@ impl PyPgEconomy {
                 maintenance_statement_timeout_ms,
                 1..=MAX_MS,
             )?;
+            knob(
+                &mut cfg.min_connections,
+                "min_connections",
+                min_connections,
+                0..=10_000,
+            )?;
+            for (target, field, value) in [
+                (
+                    &mut cfg.acquire_timeout_ms,
+                    "acquire_timeout_ms",
+                    acquire_timeout_ms,
+                ),
+                (
+                    &mut cfg.idle_connection_timeout_ms,
+                    "idle_connection_timeout_ms",
+                    idle_connection_timeout_ms,
+                ),
+                (
+                    &mut cfg.max_connection_lifetime_ms,
+                    "max_connection_lifetime_ms",
+                    max_connection_lifetime_ms,
+                ),
+                (
+                    &mut cfg.idle_in_transaction_timeout_ms,
+                    "idle_in_transaction_timeout_ms",
+                    idle_in_transaction_timeout_ms,
+                ),
+                (
+                    &mut cfg.player_operation_timeout_ms,
+                    "player_operation_timeout_ms",
+                    player_operation_timeout_ms,
+                ),
+            ] {
+                knob(target, field, value, 1..=MAX_MS)?;
+            }
             // Signs and bounds are checked by `PgConfig::validate` on connect.
             for (target, field, value) in [
                 (

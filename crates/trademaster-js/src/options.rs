@@ -47,6 +47,12 @@ struct ConnectOptions {
     prepared_token_ttl_secs: Option<i64>,
     default_trade_receive_container: Option<String>,
     server_node_id: Option<String>,
+    min_connections: Option<u32>,
+    acquire_timeout_ms: Option<u64>,
+    idle_connection_timeout_ms: Option<u64>,
+    max_connection_lifetime_ms: Option<u64>,
+    idle_in_transaction_timeout_ms: Option<u64>,
+    player_operation_timeout_ms: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -108,7 +114,13 @@ pub(crate) fn pg_config(options: Option<Value>) -> Result<PgConfig> {
         max_transient_retries,
         retry_base_backoff_ms,
         max_open_trades_per_character,
-        max_active_listings_per_account
+        max_active_listings_per_account,
+        min_connections,
+        acquire_timeout_ms,
+        idle_connection_timeout_ms,
+        max_connection_lifetime_ms,
+        idle_in_transaction_timeout_ms,
+        player_operation_timeout_ms
     );
     if cfg.max_connections == 0 {
         return Err(invalid("maxConnections", "must be at least 1"));

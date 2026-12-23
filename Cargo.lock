@@ -2471,6 +2471,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "trademaster-loadtest"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "trademaster-domain",
+ "trademaster-pg",
+ "trademaster-risk",
+ "uuid",
+]
+
+[[package]]
 name = "trademaster-pg"
 version = "1.0.0"
 dependencies = [

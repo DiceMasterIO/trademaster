@@ -8,6 +8,7 @@
 //! Files are published under names that do not exist yet and are never overwritten. A table is
 //! dropped only after its file was read back and has the exact hash and number of rows.
 
+use crate::PgEconomy;
 use crate::error::map_sqlx_error;
 use crate::internal::{TxFailure, TxResult};
 use crate::migrate::advisory_lock_key;
@@ -557,9 +558,8 @@ impl SweeperOps<'_> {
                         return Ok(None);
                     }
                 }
-                let recorded = self.record_partition_in_tx(&mut tx, table_name).await?;
-                tx.commit().await?;
-                Ok(Some(recorded))
+                let recorded = self.record_partition_in_tx(&mut tx, table_name).await;
+                PgEconomy::finish_tx(tx, recorded).await.map(Some)
             })
             .await
     }

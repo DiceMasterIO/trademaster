@@ -1192,6 +1192,12 @@ class PgEconomy:
         rejected_attempt_retention_secs: Optional[int] = None,
         outbox_retention_secs: Optional[int] = None,
         closed_escrow_retention_secs: Optional[int] = None,
+        min_connections: Optional[int] = None,
+        acquire_timeout_ms: Optional[int] = None,
+        idle_connection_timeout_ms: Optional[int] = None,
+        max_connection_lifetime_ms: Optional[int] = None,
+        idle_in_transaction_timeout_ms: Optional[int] = None,
+        player_operation_timeout_ms: Optional[int] = None,
     ) -> "PgEconomy": ...
     def player(self) -> PlayerView: ...
     def admin(self) -> PgAdminView: ...

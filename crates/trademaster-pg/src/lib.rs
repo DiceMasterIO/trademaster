@@ -53,13 +53,17 @@ pub use sweeper::{
     SweepSummary, SweeperOps,
 };
 
-use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{Connection, PgPool};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::OnceCell;
 use trademaster_domain::{Clock, EconomyError, Result};
 use trademaster_domain::{SignedToken, TokenSigner};
+
+/// How long a connection may take to answer before it goes back into the pool.
+const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Main PostgreSQL economy engine handle.
 ///
@@ -89,6 +93,22 @@ impl PgEconomy {
         }
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections)
+            .min_connections(config.min_connections)
+            .acquire_timeout(Duration::from_millis(config.acquire_timeout_ms))
+            .idle_timeout(Duration::from_millis(config.idle_connection_timeout_ms))
+            .max_lifetime(Duration::from_millis(config.max_connection_lifetime_ms))
+            // `begin_with` replaces a dead connection itself, without a round trip per operation.
+            .test_before_acquire(false)
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    // Without a limit, a connection whose server lost power keeps its place in
+                    // the pool until the kernel gives up on it, which takes a quarter of an hour.
+                    match tokio::time::timeout(RELEASE_CHECK_TIMEOUT, conn.ping()).await {
+                        Ok(alive) => alive.map(|()| true),
+                        Err(_) => Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
+                    }
+                })
+            })
             .connect_with(opts)
             .await
             .map_err(error::map_sqlx_error)?;

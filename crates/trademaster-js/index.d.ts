@@ -65,6 +65,12 @@ export interface ConnectOptions {
   lockTimeoutMs?: AmountInput;
   statementTimeoutMs?: AmountInput;
   maintenanceStatementTimeoutMs?: AmountInput;
+  minConnections?: AmountInput;
+  acquireTimeoutMs?: AmountInput;
+  idleConnectionTimeoutMs?: AmountInput;
+  maxConnectionLifetimeMs?: AmountInput;
+  idleInTransactionTimeoutMs?: AmountInput;
+  playerOperationTimeoutMs?: AmountInput;
   maxTransientRetries?: AmountInput;
   retryBaseBackoffMs?: AmountInput;
   maxOpenTradesPerCharacter?: AmountInput;

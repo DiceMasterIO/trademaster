@@ -62,7 +62,7 @@ impl AdminOps<'_> {
         let corr = self.engine.new_correlation_id();
 
         self.engine
-            .execute_with_retries(|_| {
+            .execute_promptly(|_| {
                 let req_hash = req_hash.clone();
                 let metadata = metadata.clone();
                 async move {
@@ -180,7 +180,7 @@ impl AdminOps<'_> {
         let corr = self.engine.new_correlation_id();
 
         self.engine
-            .execute_with_retries(|_| {
+            .execute_promptly(|_| {
                 let req_hash = req_hash.clone();
                 async move {
                     let (mut tx, now) = self.engine.begin_tx().await?;
@@ -320,7 +320,7 @@ impl AdminOps<'_> {
         let corr = self.engine.new_correlation_id();
 
         self.engine
-            .execute_with_retries(|_| {
+            .execute_promptly(|_| {
                 let req_hash = req_hash.clone();
                 async move {
                     let (mut tx, now) = self.engine.begin_tx().await?;

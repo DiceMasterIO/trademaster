@@ -311,6 +311,9 @@ test('PgEconomy: options, async errors, large amounts and per-pair risk context'
     { schema, maxConnections: 0 },
     { schema, idempotencyTtlSecs: 9_000_000_000_000_000 },
     { schema, preparedTokenTtlSecs: 0 },
+    { schema, minConnections: 33 },
+    { schema, acquireTimeoutMs: 0 },
+    { schema, playerOperationTimeoutMs: 0 },
   ]) {
     await assert.rejects(PgEconomy.connect(url, options), fails('InvalidInput'), JSON.stringify(options));
   }
@@ -329,6 +332,12 @@ test('PgEconomy: options, async errors, large amounts and per-pair risk context'
     preparedTokenTtlSecs: 60,
     defaultTradeReceiveContainer: 'bank',
     serverNodeId: undefined,
+    minConnections: 1,
+    acquireTimeoutMs: 5000,
+    idleConnectionTimeoutMs: 60000,
+    maxConnectionLifetimeMs: 600000,
+    idleInTransactionTimeoutMs: 10000,
+    playerOperationTimeoutMs: 20000,
   });
   assert.equal(econ.schema(), schema);
   await econ.migrate();

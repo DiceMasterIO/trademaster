@@ -65,6 +65,23 @@ impl PlayerOps<'_> {
         character_id: Option<&CharacterId>,
         currency_id: &CurrencyId,
     ) -> Result<i64> {
+        self.engine
+            .within_operation_timeout(self.read_spendable_balance(
+                realm_id,
+                account_id,
+                character_id,
+                currency_id,
+            ))
+            .await
+    }
+
+    async fn read_spendable_balance(
+        &self,
+        realm_id: &RealmId,
+        account_id: &AccountId,
+        character_id: Option<&CharacterId>,
+        currency_id: &CurrencyId,
+    ) -> Result<i64> {
         let (mut tx, now) = self.engine.begin_read_tx().await?;
         let Some(subject_id) = self
             .engine
@@ -100,6 +117,16 @@ impl PlayerOps<'_> {
 
     /// Reads an item instance by ID within `realm_id`.
     pub async fn get_item(
+        &self,
+        realm_id: &RealmId,
+        instance_id: InstanceId,
+    ) -> Result<Option<ItemInstance>> {
+        self.engine
+            .within_operation_timeout(self.read_item(realm_id, instance_id))
+            .await
+    }
+
+    async fn read_item(
         &self,
         realm_id: &RealmId,
         instance_id: InstanceId,
@@ -295,6 +322,27 @@ impl PlayerOps<'_> {
     /// Prepares an optimistic transfer token without holding DB locks across FFI boundaries.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_transfer_item(
+        &self,
+        realm_id: &RealmId,
+        actor_account: &AccountId,
+        instance_id: InstanceId,
+        to_account: &AccountId,
+        to_character: Option<&CharacterId>,
+        to_container: &ContainerId,
+    ) -> Result<PreparedTransferToken> {
+        self.engine
+            .within_operation_timeout(self.assess_transfer_item(
+                realm_id,
+                actor_account,
+                instance_id,
+                to_account,
+                to_character,
+                to_container,
+            ))
+            .await
+    }
+
+    async fn assess_transfer_item(
         &self,
         realm_id: &RealmId,
         actor_account: &AccountId,
@@ -1270,13 +1318,15 @@ impl PlayerOps<'_> {
                         )
                         .await?;
 
-                    let from_subj = self
+                    let (from_subj, to_subj) = self
                         .engine
-                        .ensure_subject_in_tx(&mut tx, realm_id, from_account, now)
-                        .await?;
-                    let to_subj = self
-                        .engine
-                        .ensure_subject_in_tx(&mut tx, realm_id, to_account, now)
+                        .ensure_subject_pair_in_tx(
+                            &mut tx,
+                            realm_id,
+                            from_account,
+                            to_account,
+                            now,
+                        )
                         .await?;
                     let from_owner = from_subj.to_string();
                     let to_owner = to_subj.to_string();
@@ -1300,32 +1350,24 @@ impl PlayerOps<'_> {
                         .fetch_all(&mut *tx)
                         .await?;
 
-                    for r in cand_rows {
-                        let bucket_str: String = r.try_get("bucket")?;
-                        let bucket: CurrencyBucket = bucket_str.parse()?;
-                        let exp: Option<DateTime<Utc>> = r.try_get("expires_at")?;
-                        let to_key = player_currency_account_key(
+                    let buckets = cand_rows
+                        .iter()
+                        .map(|r| {
+                            let bucket: CurrencyBucket =
+                                r.try_get::<String, _>("bucket")?.parse()?;
+                            Ok((bucket, r.try_get("expires_at")?))
+                        })
+                        .collect::<TxResult<Vec<_>>>()?;
+                    self.engine
+                        .ensure_wallet_buckets_in_tx(
+                            &mut tx,
                             realm_id,
                             &to_owner,
                             to_character,
                             currency_id,
-                            bucket,
-                            exp,
-                        );
-                        self.engine
-                            .ensure_currency_account_in_tx(
-                                &mut tx,
-                                &to_key,
-                                realm_id,
-                                &to_owner,
-                                to_character,
-                                currency_id,
-                                bucket,
-                                exp,
-                                false,
-                            )
-                            .await?;
-                    }
+                            &buckets,
+                        )
+                        .await?;
 
                     // Step 2: ONE single canonical FOR UPDATE lock covering BOTH sender & recipient
                     // buckets in strict account_key ASC order (deadlock-free under A->B & B->A!).
@@ -2269,6 +2311,21 @@ impl PlayerOps<'_> {
 
     /// Prepares a TOCTOU-safe optimistic trade commit token without holding DB locks across FFI.
     pub async fn prepare_trade_commit(
+        &self,
+        realm_id: &RealmId,
+        trade_id: TradeId,
+        expected_revision: i64,
+    ) -> Result<PreparedTradeCommitToken> {
+        self.engine
+            .within_operation_timeout(self.assess_trade_commit(
+                realm_id,
+                trade_id,
+                expected_revision,
+            ))
+            .await
+    }
+
+    async fn assess_trade_commit(
         &self,
         realm_id: &RealmId,
         trade_id: TradeId,

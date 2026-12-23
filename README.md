@@ -378,10 +378,12 @@ template rules, payout holds, force unlock, erasure) take no key.
 `Clock` for tests. Trade and auction operations are judged by the time their row
 lock was granted.
 
-**Contention is a distinct error.** Lock and statement timeouts, exhausted
-retries, and an exhausted connection pool return `Busy`
-(`EconomyError::is_retryable()`). The operation was rolled back; repeat it with
-the same idempotency key.
+**Contention and lost connections are a distinct error.** Lock and statement
+timeouts, exhausted retries, an exhausted connection pool, and a database that
+restarts, drops the connection, or stops answering return `Busy`
+(`EconomyError::is_retryable()`). Repeat the call with the same idempotency key.
+When the connection broke at the wrong moment the operation may already have
+taken effect; the key makes sure it does so once.
 
 **Consume events with `economy.outbox()`.** `poll(consumer, limit)`
 returns events in commit order and `ack(consumer, cursor)` moves the consumer
@@ -715,6 +717,7 @@ state, so PgBouncer in transaction mode works. The CLI always runs in this mode.
 On a direct connection, set it to `false` to cache query plans. Keep the schema
 in `PgConfig` (or `--schema`), not in `search_path`. Size `max_connections` of
 each process so that all processes together fit the pool.
+[docs/load-testing.md](docs/load-testing.md) has measurements and how to size it.
 
 ### Schedule
 
@@ -765,9 +768,9 @@ ORDER BY since;
 
 The monitoring role needs `pg_read_all_stats` to see other users' sessions.
 `SELECT pg_terminate_backend(<pid>)` ends a session, and
-`ROLLBACK PREPARED '<gid>'` a prepared transaction. Setting
-`idle_in_transaction_session_timeout` on the server prevents the most common
-case. `outbox-consumers` shows the resulting backlog.
+`ROLLBACK PREPARED '<gid>'` a prepared transaction. TradeMaster ends its own
+idle transactions; setting `idle_in_transaction_session_timeout` on the server
+does the same for other programs. `outbox-consumers` shows the resulting backlog.
 
 ### Upgrading from 1.0.0
 
@@ -873,7 +876,11 @@ treat backups as secrets.
 | Empty escrow accounts | 7 days | `closed_escrow_retention` |
 | Lock / statement / maintenance timeout | 5 s / 15 s / 30 min | configurable |
 | Transient retries | 6, 15 ms base backoff | configurable |
-| Pool size | 32 (Rust), 16 (Python) | `max_connections` |
+| Pool size | 32 (Rust), 16 (Python) | `max_connections`, `min_connections` |
+| Wait for a pooled connection | 10 s | `acquire_timeout_ms` |
+| Player operation, retries and hooks included | 20 s | `player_operation_timeout_ms` |
+| Pause between two statements of a transaction | 15 s | `idle_in_transaction_timeout_ms` |
+| Unused / total life of a pooled connection | 10 min / 30 min | `idle_connection_timeout_ms`, `max_connection_lifetime_ms` |
 | Auction search page | 50 | 200 |
 | Outbox poll | caller's `limit` | 1,000 |
 | Metadata nesting | | 64 levels |
@@ -895,6 +902,7 @@ evaluation, the CLI, and the two language bindings in separate crates:
 | [`trademaster-risk`](crates/trademaster-risk) | Outbox consumer, rolling trimmed-median baselines, 7 anti-RMT rules, payout holds, and GM flag triage |
 | [`trademaster-cli`](crates/trademaster-cli) | Admin, forensic debugging, LiveOps, and archival binary |
 | [`trademaster-py`](crates/trademaster-py) | `PyO3` (`abi3-py39`) + `Maturin` Python extension and `.pyi` stubs |
+| [`trademaster-loadtest`](crates/trademaster-loadtest) | Load and crash test with several processes, see [docs/load-testing.md](docs/load-testing.md); not published |
 | [`trademaster-js`](crates/trademaster-js) | `NAPI-RS` v3 Node.js / Bun native addon, `index.d.ts`, and 5-target npm staging |
 
 Run the local checks:

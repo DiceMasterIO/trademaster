@@ -2006,6 +2006,25 @@ impl PlayerOps<'_> {
         buyer_character_id: Option<CharacterId>,
         receive_container: ContainerId,
     ) -> Result<PreparedAuctionBuyoutToken> {
+        self.engine
+            .within_operation_timeout(self.assess_auction_buyout(
+                realm_id,
+                listing_id,
+                buyer_account_id,
+                buyer_character_id,
+                receive_container,
+            ))
+            .await
+    }
+
+    async fn assess_auction_buyout(
+        &self,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+        buyer_account_id: AccountId,
+        buyer_character_id: Option<CharacterId>,
+        receive_container: ContainerId,
+    ) -> Result<PreparedAuctionBuyoutToken> {
         let (mut tx, now) = self.engine.begin_read_tx().await?;
         self.engine
             .check_gate_in_tx(&mut tx, realm_id, MarketGate::Auctions)
@@ -2273,6 +2292,16 @@ impl PlayerOps<'_> {
         realm_id: &RealmId,
         listing_id: ListingId,
     ) -> Result<Option<AuctionListing>> {
+        self.engine
+            .within_operation_timeout(self.read_auction(realm_id, listing_id))
+            .await
+    }
+
+    async fn read_auction(
+        &self,
+        realm_id: &RealmId,
+        listing_id: ListingId,
+    ) -> Result<Option<AuctionListing>> {
         let (mut tx, _) = self.engine.begin_read_tx().await?;
         let res = self
             .engine
@@ -2288,6 +2317,15 @@ impl PlayerOps<'_> {
     /// Returns at most 200 rows; pass [`AuctionSearchRow::cursor`] of the last one as
     /// [`AuctionSearchFilter::after`] to continue.
     pub async fn search_auctions(
+        &self,
+        filter: &AuctionSearchFilter,
+    ) -> Result<Vec<AuctionSearchRow>> {
+        self.engine
+            .within_operation_timeout(self.read_auction_page(filter))
+            .await
+    }
+
+    async fn read_auction_page(
         &self,
         filter: &AuctionSearchFilter,
     ) -> Result<Vec<AuctionSearchRow>> {

@@ -56,7 +56,7 @@ pub mod arg {
         idempotency_ttl_secs,
         maintenance_statement_timeout_ms, max_trade_ttl_secs, max_auction_duration_secs,
         auction_payout_review_window_secs, rejected_attempt_retention_secs, outbox_retention_secs,
-        closed_escrow_retention_secs,
+        closed_escrow_retention_secs, min_connections, acquire_timeout_ms, idle_connection_timeout_ms, max_connection_lifetime_ms, idle_in_transaction_timeout_ms, player_operation_timeout_ms,
         max_active_listings_cap = "max_active_listings_per_account",
         patch_max_stack_size = "max_stack_size",
         prepared_token_ttl_override = "prepared_token_ttl_secs",

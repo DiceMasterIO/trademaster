@@ -9,7 +9,7 @@
 //! databases and prepared transactions.
 
 use crate::PgEconomy;
-use crate::internal::TxResult;
+use crate::internal::{TxFailure, TxResult};
 use crate::migrate::advisory_lock_key;
 use crate::stmt;
 use chrono::{DateTime, Utc};
@@ -137,7 +137,7 @@ impl OutboxOps<'_> {
     pub async fn unregister(&self, consumer_id: &str) -> Result<bool> {
         validate_consumer_id(consumer_id)?;
         self.engine
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, _) = self.engine.begin_tx().await?;
                 let removed = stmt::query(
                     &self
@@ -160,7 +160,7 @@ impl OutboxOps<'_> {
         validate_consumer_id(consumer_id)?;
         self.engine.adopt_foreign_outbox_rows().await?;
         self.engine
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, _) = self.engine.begin_tx().await?;
                 let events = self.poll_in_tx(&mut tx, consumer_id, limit).await?;
                 tx.commit().await?;
@@ -176,7 +176,7 @@ impl OutboxOps<'_> {
     pub async fn ack(&self, consumer_id: &str, cursor: &OutboxCursor) -> Result<bool> {
         validate_consumer_id(consumer_id)?;
         self.engine
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, now) = self.engine.begin_tx().await?;
                 let moved = self.ack_in_tx(&mut tx, consumer_id, cursor, now).await?;
                 tx.commit().await?;
@@ -227,6 +227,34 @@ impl OutboxOps<'_> {
                 self.lock_consumer_in_tx(tx, consumer_id).await?.flatten()
             }
         };
+        self.read_after_in_tx(tx, cursor, limit).await
+    }
+
+    /// Like [`Self::poll_undecoded_in_tx`], but returns `None` instead of waiting while another
+    /// transaction is polling or acknowledging for the same consumer.
+    #[doc(hidden)]
+    pub async fn try_poll_undecoded_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+        limit: i64,
+    ) -> TxResult<Option<Vec<(OutboxCursor, Result<OutboxEvent>)>>> {
+        match self.try_lock_consumer_in_tx(tx, consumer_id).await? {
+            Lock::Granted(cursor) => self.read_after_in_tx(tx, cursor, limit).await.map(Some),
+            Lock::Taken => Ok(None),
+            Lock::Unknown => self
+                .poll_undecoded_in_tx(tx, consumer_id, limit)
+                .await
+                .map(Some),
+        }
+    }
+
+    async fn read_after_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cursor: Option<OutboxCursor>,
+        limit: i64,
+    ) -> TxResult<Vec<(OutboxCursor, Result<OutboxEvent>)>> {
         let (after_xid, after_id) = cursor.map_or((0, Uuid::nil()), |c| (c.tx_xid, c.outbox_id));
 
         // The text form must not be called `tx_xid`: ORDER BY prefers an output name to a column,
@@ -276,12 +304,57 @@ impl OutboxOps<'_> {
         now: DateTime<Utc>,
     ) -> TxResult<bool> {
         let Some(position) = self.lock_consumer_in_tx(tx, consumer_id).await? else {
-            return Err(EconomyError::NotFound {
-                entity_type: "outbox_consumer".to_string(),
-                entity_id: consumer_id.to_string(),
-            }
-            .into());
+            return Err(unknown_consumer(consumer_id));
         };
+        self.advance_in_tx(tx, consumer_id, position, cursor, now)
+            .await
+    }
+
+    /// Like [`Self::ack_in_tx`], but returns `None` instead of waiting while another
+    /// transaction is acknowledging for the same consumer.
+    #[doc(hidden)]
+    pub async fn try_ack_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+        cursor: &OutboxCursor,
+        now: DateTime<Utc>,
+    ) -> TxResult<Option<bool>> {
+        match self.try_lock_consumer_in_tx(tx, consumer_id).await? {
+            Lock::Granted(position) => self
+                .advance_in_tx(tx, consumer_id, position, cursor, now)
+                .await
+                .map(Some),
+            Lock::Taken => Ok(None),
+            Lock::Unknown => Err(unknown_consumer(consumer_id)),
+        }
+    }
+
+    async fn try_lock_consumer_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+    ) -> TxResult<Lock> {
+        let sql = [CONSUMER_POSITION, " FOR UPDATE SKIP LOCKED"].concat();
+        if let Some(position) = self.consumer_position_in_tx(tx, consumer_id, &sql).await? {
+            return Ok(Lock::Granted(position));
+        }
+        let exists = self
+            .consumer_position_in_tx(tx, consumer_id, CONSUMER_POSITION)
+            .await?
+            .is_some();
+        Ok(if exists { Lock::Taken } else { Lock::Unknown })
+    }
+
+    /// Moves a consumer that is locked and stands at `position`.
+    async fn advance_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+        position: Option<OutboxCursor>,
+        cursor: &OutboxCursor,
+        now: DateTime<Utc>,
+    ) -> TxResult<bool> {
         if position.is_some_and(|p| p >= *cursor) {
             return Ok(false);
         }
@@ -337,13 +410,20 @@ impl OutboxOps<'_> {
         tx: &mut Transaction<'_, Postgres>,
         consumer_id: &str,
     ) -> TxResult<Option<Option<OutboxCursor>>> {
-        let row = stmt::query(&self.engine.sql(
-            "SELECT last_tx_xid::TEXT AS last_tx_xid, last_outbox_id \
-             FROM {{S}}.outbox_consumers WHERE consumer_id = $1 FOR UPDATE",
-        ))
-        .bind(consumer_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+        let sql = [CONSUMER_POSITION, " FOR UPDATE"].concat();
+        self.consumer_position_in_tx(tx, consumer_id, &sql).await
+    }
+
+    async fn consumer_position_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+        sql: &str,
+    ) -> TxResult<Option<Option<OutboxCursor>>> {
+        let row = stmt::query(&self.engine.sql(sql))
+            .bind(consumer_id)
+            .fetch_optional(&mut **tx)
+            .await?;
         let Some(row) = row else { return Ok(None) };
         let xid: Option<String> = row.try_get("last_tx_xid")?;
         let outbox_id: Option<Uuid> = row.try_get("last_outbox_id")?;
@@ -355,6 +435,27 @@ impl OutboxOps<'_> {
             _ => None,
         }))
     }
+}
+
+/// Outcome of locking a consumer without waiting.
+enum Lock {
+    /// Locked, with its position.
+    Granted(Option<OutboxCursor>),
+    /// Another transaction holds it.
+    Taken,
+    /// There is no such consumer.
+    Unknown,
+}
+
+const CONSUMER_POSITION: &str = "SELECT last_tx_xid::TEXT AS last_tx_xid, last_outbox_id \
+     FROM {{S}}.outbox_consumers WHERE consumer_id = $1";
+
+fn unknown_consumer(consumer_id: &str) -> TxFailure {
+    EconomyError::NotFound {
+        entity_type: "outbox_consumer".to_string(),
+        entity_id: consumer_id.to_string(),
+    }
+    .into()
 }
 
 impl PgEconomy {

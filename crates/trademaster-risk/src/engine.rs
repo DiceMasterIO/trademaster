@@ -107,6 +107,8 @@ enum Step {
     Done(Vec<RiskFlag>),
     /// Another worker of the same consumer is already past it; this event comes next.
     Overtaken(Option<OutboxCursor>),
+    /// Another worker of the same consumer is evaluating right now.
+    Elsewhere,
 }
 
 impl RiskEngine {
@@ -167,7 +169,8 @@ impl RiskEngine {
     ///
     /// Each event is evaluated in a transaction of its own that also contains its flags, their
     /// mitigation, and the consumer's position, so it takes effect exactly once however many
-    /// workers share a `consumer_id` and wherever they are interrupted. Different consumer ids
+    /// workers share a `consumer_id` and wherever they are interrupted. A worker that finds
+    /// another one at work returns early instead of waiting for it. Different consumer ids
     /// evaluate the same events independently. An event that cannot be processed is recorded
     /// (see [`Self::list_dead_letters`]) and skipped.
     ///
@@ -278,6 +281,9 @@ impl RiskEngine {
                 }
                 // Nothing left, or the consumer was set back: what was read is out of date.
                 Ok(Step::Overtaken(_)) => return Ok(poll),
+                // Events are evaluated one after the other, so a second worker could only wait.
+                // More of them would make each other slower and occupy a connection each.
+                Ok(Step::Elsewhere) => return Ok(poll),
                 Err(err) if poll.evaluated > 0 => {
                     tracing::warn!(
                         consumer = consumer_id, error = %err,
@@ -311,7 +317,7 @@ impl RiskEngine {
         loop {
             let read = self
                 .economy
-                .execute_with_retries(|_| async move {
+                .execute_in_background(|_| async move {
                     separate_timeout(self.fetch_once(outbox_consumer, limit).await)
                 })
                 .await?;
@@ -329,8 +335,13 @@ impl RiskEngine {
         let events = self
             .economy
             .outbox()
-            .poll_undecoded_in_tx(&mut tx, outbox_consumer, limit)
+            .try_poll_undecoded_in_tx(&mut tx, outbox_consumer, limit)
             .await?;
+        // Another worker is at work, and reading its events would only hold it up.
+        let Some(events) = events else {
+            tx.commit().await?;
+            return Ok(Batch::new());
+        };
         let ids: Vec<Uuid> = events.iter().map(|(c, _)| c.outbox_id).collect();
         // Events seen before the consumer was migrated come with a count of -1. The watermark
         // takes over from the skips once another server has adopted the outbox.
@@ -383,7 +394,7 @@ impl RiskEngine {
         let skipped = skipped.as_ref();
         let clean_up = prune && self.housekeeping_is_due();
         self.economy
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, now) = self.economy.begin_tx().await?;
                 if let Some(cursor) = skipped {
                     self.ack(&mut tx, outbox_consumer, cursor, now).await?;
@@ -442,7 +453,7 @@ impl RiskEngine {
     ) -> Result<Step> {
         let try_once = async |attempt: &Attempt<'_>, timed_out: bool| {
             self.economy
-                .execute_with_retries(|_| async move {
+                .execute_in_background(|_| async move {
                     separate_timeout(
                         self.process_once(
                             outbox_consumer,
@@ -508,7 +519,7 @@ impl RiskEngine {
 
     async fn record_timeout(&self, outbox_consumer: &str, cursor: &OutboxCursor) -> Result<i32> {
         self.economy
-            .execute_with_retries(|_| async move {
+            .execute_in_background(|_| async move {
                 let (mut tx, now) = self.economy.begin_tx().await?;
                 let count = stmt::query_scalar(&self.sql(
                     "INSERT INTO {{S}}.risk_event_timeouts AS t (consumer_id, outbox_id, timeouts, last_at) \
@@ -530,6 +541,9 @@ impl RiskEngine {
 
     /// One transaction: acknowledgement, evaluation, flags, and mitigation, or as much of it
     /// as `attempt` asks for.
+    ///
+    /// Most events raise nothing. Those are not worth waiting for the disk: a crash that undoes
+    /// the evaluation undoes the acknowledgement with it, and the event is read again.
     async fn process_once(
         &self,
         outbox_consumer: &str,
@@ -539,12 +553,21 @@ impl RiskEngine {
         attempt: &Attempt<'_>,
         timed_out: bool,
     ) -> TxResult<Step> {
-        let (mut tx, now) = self.economy.begin_tx().await?;
+        let (mut tx, now) = self.economy.begin_forgettable_tx().await?;
         self.report_locks_as_such(&mut tx).await?;
-        // Waits for other workers of this consumer. The batch was read without gaps and in
-        // order, and a consumer never moves back, so if it is not past this event yet then
-        // everything before it has been dealt with, here or by another worker.
-        if !self.ack(&mut tx, outbox_consumer, cursor, now).await? {
+        // The batch was read without gaps and in order, and a consumer never moves back, so if
+        // it is not past this event yet then everything before it has been dealt with, here or
+        // by another worker.
+        let acknowledged = self
+            .economy
+            .outbox()
+            .try_ack_in_tx(&mut tx, outbox_consumer, cursor, now)
+            .await?;
+        let Some(acknowledged) = acknowledged else {
+            tx.commit().await?;
+            return Ok(Step::Elsewhere);
+        };
+        if !acknowledged {
             let position = self
                 .economy
                 .outbox()
@@ -583,6 +606,9 @@ impl RiskEngine {
         if let Some(note) = note {
             self.record_dead_letter(&mut tx, consumer_id, cursor, &note, now)
                 .await?;
+            self.economy.make_durable(&mut tx).await?;
+        } else if !flags.is_empty() {
+            self.economy.make_durable(&mut tx).await?;
         }
         tx.commit().await?;
         Ok(Step::Done(flags))

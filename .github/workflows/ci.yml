@@ -135,12 +135,18 @@ jobs:
           DATABASE_URL: postgres://trademaster:trademaster_dev_password@127.0.0.1:5439/trademaster
         run: |
           : "${DATABASE_URL:?}"
-          cargo test -p trademaster-pg --all-targets --locked -- --nocapture
-          cargo test -p trademaster-risk --all-targets --locked -- --nocapture
-          cargo test -p trademaster-cli --all-targets --locked -- --nocapture
+          cargo test -p trademaster-pg --all-targets --locked --no-fail-fast -- --nocapture
+          cargo test -p trademaster-risk --all-targets --locked --no-fail-fast -- --nocapture
+          cargo test -p trademaster-cli --all-targets --locked --no-fail-fast -- --nocapture
           cargo run --locked -p trademaster-pg --example 01_p2p_trade_and_sidecar_hook
           cargo run --locked -p trademaster-pg --example 02_crafting_and_auction_house
           cargo run --locked -p trademaster-risk --example 03_liveops_risk_and_rollbacks
+      # Last, because it restarts the database.
+      - name: Short load test with faults
+        env:
+          DATABASE_URL: postgres://trademaster:trademaster_dev_password@127.0.0.1:5439/trademaster
+          TM_LOADTEST_DB_CONTAINER: ${{ job.services.postgres.id }}
+        run: cargo test -p trademaster-loadtest --all-targets --locked -- --nocapture --test-threads=1
 
   pgbouncer-transaction-pooling:
     runs-on: ubuntu-latest
@@ -178,7 +184,7 @@ jobs:
         run: |
           # Without a test that reads the variable this job would prove nothing.
           grep -rq PGBOUNCER_URL crates/trademaster-pg/tests
-          cargo test -p trademaster-pg --all-targets --locked -- --nocapture
+          cargo test -p trademaster-pg --all-targets --locked --no-fail-fast -- --nocapture
 
   python-bindings:
     runs-on: ubuntu-latest

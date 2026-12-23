@@ -373,7 +373,8 @@ async fn contended_bids_appear_in_the_timeline_in_the_order_they_won() {
             _ => None,
         })
         .collect();
-    assert!(bids.len() > 5);
+    // The highest bidder alone may win every one of its five rounds.
+    assert!(bids.len() >= 5);
     assert!(bids.is_sorted(), "{bids:?}");
     drop_schema(&econ).await;
 }

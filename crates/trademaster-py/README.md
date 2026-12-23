@@ -58,7 +58,8 @@ except tm.InsufficientFundsError as error:
     print(error.code, error.required, error.available)
 ```
 
-* Only `BusyError` (lock, statement or pool timeout) is retryable: repeat the identical call.
+* Only `BusyError` (lock, statement or pool timeout, or a lost connection) is retryable: repeat the
+  identical call with the same idempotency key.
 * Wrong argument types and invalid Unicode raise `ArgumentTypeError` / `ArgumentValueError`,
   subclasses of `InvalidInputError` that are also `TypeError` / `ValueError`.
 * Unknown keys in requests are refused. Pass prepared tokens back unchanged: they are signed. Each can be committed

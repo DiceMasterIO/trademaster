@@ -246,8 +246,10 @@ pub enum EconomyError {
         provider_tx_id: String,
     },
 
-    /// The operation lost a race for a lock, a connection, or time and was fully rolled back.
-    /// Retrying it unchanged (with the same idempotency key) is safe and expected to succeed.
+    /// The operation lost a race for a lock, a connection, or time and was fully rolled back, or
+    /// it lost contact with the database, which may or may not have completed it. Retrying it
+    /// unchanged (with the same idempotency key) is safe in every case, takes effect once, and
+    /// is expected to succeed.
     #[error("economy is busy, retry shortly: {message}")]
     Busy {
         /// Diagnostic message.
