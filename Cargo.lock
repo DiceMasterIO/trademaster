@@ -2438,6 +2438,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "trademaster-demo"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "hex",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "trademaster-domain",
+ "trademaster-loadtest",
+ "trademaster-pg",
+ "trademaster-risk",
+ "uuid",
+]
+
+[[package]]
 name = "trademaster-domain"
 version = "1.0.0"
 dependencies = [

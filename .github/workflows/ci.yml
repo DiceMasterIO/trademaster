@@ -101,6 +101,19 @@ jobs:
       - run: cargo test -p trademaster-domain --all-targets --locked
       - run: cargo test -p trademaster-cli --bin trademaster-cli --locked
 
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # Starts and kills a database of its own.
+      - run: docker pull postgres:18
+      - run: cargo test -p trademaster-demo --locked -- --nocapture
+
   postgres-concurrency-and-upgrades:
     runs-on: ubuntu-latest
     strategy:

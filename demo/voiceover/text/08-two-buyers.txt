@@ -1,0 +1,19 @@
+So that is a good day. This is a bad one. <break time="1.2s" />
+
+A thief gets into Isolde's account. She has Greywake, and two friends, Crow and Jackdaw. <break time="1.2s" />
+
+From two different servers, at the same moment, she gives the same sword to both of them. <break time="1.2s" />
+
+First, the way most of us have written it once. Look whether she has the sword. She does. Then hand it over. <break time="1.2s" />
+
+But both servers looked before either of them wrote. So both said yes, and now there are two swords. <break time="1.2s" />
+
+We ran that two thousand times. Almost every sword became two. <break time="1.2s" />
+
+That code passes every test you do with one player. It fails on launch day. <break time="1.2s" />
+
+Now the same attack on TradeMaster. <break time="1.2s" />
+
+The first request locks the sword. The second has to wait, looks again, and finds that it is no longer hers to give. <break time="1.2s" />
+
+Two thousand swords. Four thousand attempts. Each sword was delivered exactly once.

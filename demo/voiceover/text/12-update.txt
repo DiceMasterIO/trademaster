@@ -1,0 +1,3 @@
+Not every shutdown is an accident. Sometimes you just want to ship an update. <break time="1.2s" />
+
+So we replace every game server, one after another, while people keep trading. No maintenance window.

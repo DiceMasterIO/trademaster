@@ -1,0 +1,9 @@
+Now let's break something bigger. This town is a game server, full of players in the middle of trades. <break time="1.2s" />
+
+And we kill it. No warning, no shutdown. <break time="1.2s" />
+
+Its players move to the other servers, and the same requests are sent again. <break time="1.2s" />
+
+Each of those trades either happened completely, or not at all. When it is sent again, it counts once. <break time="1.2s" />
+
+Nothing was half finished. The counters have not moved.

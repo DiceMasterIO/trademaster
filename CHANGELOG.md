@@ -67,6 +67,7 @@ CLI:
 - A lost database connection, a restarting server and a server that stops answering are `Busy` too (were `Internal`, or waited forever). Repeating the call with its idempotency key finds out whether it had taken effect and never applies it twice. Dead pooled connections are replaced without an error, and a short absence of the server is bridged.
 - `PgConfig` has `min_connections`, `acquire_timeout_ms` (10 seconds; was 30), `idle_connection_timeout_ms`, `max_connection_lifetime_ms`, `idle_in_transaction_timeout_ms` (15 seconds) and `player_operation_timeout_ms` (20 seconds). The last two also limit commit hooks. Python and Node.js have them as connect options.
 - `trademaster-loadtest` and `docs/load-testing.md`.
+- `trademaster-demo`, `demo/run.sh` and `docs/demo.md`.
 - `EconomyError::Busy` and `EconomyError::is_retryable()` for lock and statement timeouts, exhausted transient retries, and connection pool exhaustion (previously `Internal`). Python: `BusyError`.
 - Retention pruning of `rejected_attempts`, `outbox_events`, and empty escrow accounts of closed trades and listings.
 - `PgConfig`: `maintenance_statement_timeout_ms`, `max_trade_ttl`, `max_auction_duration`, `auction_payout_review_window`, `payout_screening`, and retention durations.

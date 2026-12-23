@@ -30,9 +30,9 @@ use trademaster_pg::{PgConfig, PgEconomy, stmt};
 use uuid::Uuid;
 
 /// Swords every player starts with.
-const SWORDS: usize = 3;
+pub const SWORDS: usize = 3;
 /// Ore every player starts with.
-const ORE: i64 = 1_000_000;
+pub const ORE: i64 = 1_000_000;
 /// Listings that draw half of all bids in the mixed scenario.
 const HOT_LISTINGS: usize = 5;
 /// How long a pod may take to answer a command.
@@ -294,6 +294,7 @@ where
     }
 }
 
+/// Hands out what players start with and remembers it for the audit.
 struct Seeder {
     econ: PgEconomy,
     model: Mutex<Model>,
@@ -398,19 +399,24 @@ impl Seeder {
 }
 
 async fn seed(econ: &PgEconomy, args: &RunArgs) -> Result<Model> {
+    seed_players(econ, args.workload.players, args.workload.scenario).await
+}
+
+/// Gives `players` players money, ore, and swords, and posts the listings everyone wants.
+pub async fn seed_players(econ: &PgEconomy, players: usize, scenario: Scenario) -> Result<Model> {
     let seeder = Arc::new(Seeder {
         econ: econ.clone(),
         model: Mutex::default(),
         permits: Semaphore::new(32),
     });
     let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..args.workload.players {
-        tasks.spawn(seeder.clone().equip(player(index), args.workload.scenario));
+    for index in 0..players {
+        tasks.spawn(seeder.clone().equip(player(index), scenario));
     }
     while let Some(done) = tasks.join_next().await {
         done??;
     }
-    let hot = match args.workload.scenario {
+    let hot = match scenario {
         Scenario::Mixed => HOT_LISTINGS,
         Scenario::HotBid => 1,
         Scenario::PayOne | Scenario::Pay => 0,
@@ -470,7 +476,8 @@ struct Results {
     problems: Vec<String>,
 }
 
-fn machine() -> String {
+/// Processor of this machine, for reports.
+pub fn machine() -> String {
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let model = cpuinfo
         .lines()

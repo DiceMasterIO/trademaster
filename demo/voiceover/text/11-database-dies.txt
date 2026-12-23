@@ -1,0 +1,9 @@
+That was one server. But what about the vault itself? <break time="1.2s" />
+
+We kill the database, while everybody is trading. <break time="1.2s" />
+
+Until it is back, nobody can trade. The game servers don't fall over. They wait, and they try again. <break time="1.2s" />
+
+Then Postgres comes back, and reads its own journal. <break time="1.2s" />
+
+Every single trade that was ever confirmed to a player is still there.

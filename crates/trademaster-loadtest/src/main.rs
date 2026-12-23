@@ -2,16 +2,8 @@
 //!
 //! See `docs/load-testing.md` for how to run it and how to read the results.
 
-mod audit;
-mod coordinator;
-mod database;
-mod journal;
-mod ops;
-mod pod;
-mod proxy;
-mod report;
-
 use clap::{Parser, Subcommand};
+use trademaster_loadtest::{coordinator, pod};
 
 #[derive(Parser)]
 #[command(version, about)]

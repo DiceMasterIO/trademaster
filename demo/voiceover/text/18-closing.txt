@@ -1,0 +1,7 @@
+TradeMaster is open source, and free to use. It runs on the Postgres you probably have already. <break time="1.2s" />
+
+It is young. It has not run in a live game yet, and we won't pretend that it has. <break time="1.2s" />
+
+So don't take our word for it. This whole demo is one command. Run it on your own machine, and try to break it yourself. <break time="1.2s" />
+
+And if you do break it, we would really like to know how.

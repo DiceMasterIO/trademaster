@@ -1,0 +1,9 @@
+Here is a question that keeps server programmers awake. You send a payment, and the reply never comes. Did it go through? <break time="1.2s" />
+
+If you don't send it again, the player may lose their purchase. If you do, they may pay twice. <break time="1.2s" />
+
+With TradeMaster, every request carries its own key. So just send it again. <break time="1.2s" />
+
+We send this one five times. It is paid once, and every time you get the same answer. <break time="1.2s" />
+
+And if somebody uses that key for a different payment, it is refused.

@@ -7,13 +7,13 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::Args;
 use rand::Rng;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trademaster_domain::{EconomyError, IdempotencyKey, InstanceId, ListingId, TradeId};
@@ -134,6 +134,11 @@ pub struct PodArgs {
     /// How many processes served this slot before.
     #[arg(long)]
     pub generation: u32,
+    /// Start without players and serve those named by later commands: `take N,N,..`,
+    /// `drop N,N,..`, `adopt SLOT` (finish the open calls of a dead server), and
+    /// `think MIN:MAX`. Each is answered with its first word when done.
+    #[arg(long)]
+    pub empty: bool,
     #[command(flatten)]
     pub workload: Workload,
 }
@@ -172,6 +177,9 @@ struct Pod {
     journal: Journal,
     view: Mutex<View>,
     stopping: AtomicBool,
+    /// Players served here, each with the switch that makes them leave.
+    serving: Mutex<BTreeMap<usize, Arc<AtomicBool>>>,
+    think_ms: (AtomicU64, AtomicU64),
 }
 
 /// Announces a state change to the coordinator.
@@ -213,21 +221,27 @@ pub async fn run(args: PodArgs) -> Result<()> {
         .join(journal::file_name(args.slot, args.generation));
     let pod = Arc::new(Pod {
         journal: Journal::create(&file)?,
-        args,
         econ,
         view: Mutex::default(),
         stopping: AtomicBool::new(false),
+        serving: Mutex::default(),
+        think_ms: (
+            AtomicU64::new(args.workload.think_ms.0),
+            AtomicU64::new(args.workload.think_ms.1),
+        ),
+        args,
     });
+    let first = if pod.args.empty {
+        Vec::new()
+    } else {
+        (pod.args.slot..pod.args.workload.players)
+            .step_by(pod.args.slots)
+            .collect()
+    };
+    let first = pod.enroll(first);
 
     // Players whose server died repeat what they had asked for, then play on.
-    let mut retried = tokio::task::JoinSet::new();
-    for (key, op) in orphans {
-        let pod = pod.clone();
-        retried.spawn(async move { pod.finish(&key, &op, None).await });
-    }
-    while let Some(done) = retried.join_next().await {
-        done??;
-    }
+    pod.clone().repeat_all(orphans).await?;
     pod.look_around().await?;
     tell("serving")?;
 
@@ -242,8 +256,8 @@ pub async fn run(args: PodArgs) -> Result<()> {
             players.spawn(pod.clone().arrivals(rate));
         }
         None => {
-            for index in pod.my_players() {
-                players.spawn(pod.clone().play(index));
+            for (index, leave) in first {
+                players.spawn(pod.clone().play(index, leave));
             }
         }
     }
@@ -252,7 +266,7 @@ pub async fn run(args: PodArgs) -> Result<()> {
         tokio::select! {
             command = commands.recv() => match command.as_deref() {
                 Some("stop") | None => break,
-                _ => {}
+                Some(command) => pod.clone().obey(command, &mut players).await?,
             },
             Some(done) = background.join_next() => {
                 done??;
@@ -260,7 +274,6 @@ pub async fn run(args: PodArgs) -> Result<()> {
             }
             Some(done) = players.join_next() => {
                 done??;
-                bail!("a player left early");
             }
         }
     }
@@ -287,23 +300,92 @@ async fn connect(args: &PodArgs) -> Result<PgEconomy> {
 
 type Task = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+/// A player with the switch that makes them leave.
+type Seat = (usize, Arc<AtomicBool>);
+
+fn parse_indexes(text: &str) -> Result<Vec<usize>> {
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().context("bad player number"))
+        .collect()
+}
+
 impl Pod {
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    fn my_players(&self) -> impl Iterator<Item = usize> + use<> {
-        (self.args.slot..self.args.workload.players).step_by(self.args.slots)
+    fn enroll(&self, players: Vec<usize>) -> Vec<Seat> {
+        let mut serving = lock(&self.serving);
+        players
+            .into_iter()
+            .map(|index| {
+                let leave = Arc::new(AtomicBool::new(false));
+                serving.insert(index, leave.clone());
+                (index, leave)
+            })
+            .collect()
+    }
+
+    /// Carries out a command given while serving.
+    async fn obey(
+        self: Arc<Self>,
+        command: &str,
+        players: &mut tokio::task::JoinSet<Result<()>>,
+    ) -> Result<()> {
+        let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
+        match verb {
+            "take" => {
+                let seats = self.enroll(parse_indexes(rest)?);
+                self.look_around().await?;
+                for (index, leave) in seats {
+                    players.spawn(self.clone().play(index, leave));
+                }
+            }
+            "drop" => {
+                let mut serving = lock(&self.serving);
+                for index in parse_indexes(rest)? {
+                    if let Some(leave) = serving.remove(&index) {
+                        leave.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            "adopt" => {
+                let slot = rest.parse().context("bad slot")?;
+                let orphans = journal::unanswered(&self.args.journal_dir, slot)?;
+                self.clone().repeat_all(orphans).await?;
+            }
+            "think" => {
+                let (min, max) = parse_range(rest).map_err(anyhow::Error::msg)?;
+                self.think_ms.0.store(min, Ordering::SeqCst);
+                self.think_ms.1.store(max, Ordering::SeqCst);
+            }
+            _ => bail!("unknown command `{command}`"),
+        }
+        tell(verb)
+    }
+
+    /// Repeats calls another process never got an answer to, with their old keys.
+    async fn repeat_all(self: Arc<Self>, calls: Vec<(String, Op)>) -> Result<()> {
+        let mut retried = tokio::task::JoinSet::new();
+        for (key, op) in calls {
+            let pod = self.clone();
+            retried.spawn(async move { pod.finish(&key, &op, None).await });
+        }
+        while let Some(done) = retried.join_next().await {
+            done??;
+        }
+        Ok(())
+    }
+
+    fn my_players(&self) -> Vec<usize> {
+        lock(&self.serving).keys().copied().collect()
     }
 
     fn random_local(&self) -> String {
-        let count = self.args.workload.players.div_ceil(self.args.slots);
-        let index = self.args.slot + rand::rng().random_range(0..count) * self.args.slots;
-        player(if index < self.args.workload.players {
-            index
-        } else {
-            self.args.slot
-        })
+        let serving = lock(&self.serving);
+        let nth = rand::rng().random_range(0..serving.len().max(1));
+        player(serving.keys().nth(nth).copied().unwrap_or(self.args.slot))
     }
 
     fn random_player(&self) -> String {
@@ -311,9 +393,9 @@ impl Pod {
     }
 
     /// Sleeps in short steps so that stopping does not take a whole pause.
-    async fn pause(&self, length: Duration) {
+    async fn pause(&self, length: Duration, leave: &AtomicBool) {
         let until = Instant::now() + length;
-        while !self.stopping() {
+        while !self.stopping() && !leave.load(Ordering::SeqCst) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -322,15 +404,21 @@ impl Pod {
         }
     }
 
-    async fn play(self: Arc<Self>, index: usize) -> Result<()> {
+    fn think(&self) -> (u64, u64) {
+        let max = self.think_ms.1.load(Ordering::SeqCst);
+        (self.think_ms.0.load(Ordering::SeqCst).min(max), max)
+    }
+
+    async fn play(self: Arc<Self>, index: usize, leave: Arc<AtomicBool>) -> Result<()> {
         let who = player(index);
-        let (min, max) = self.args.workload.think_ms;
-        let first = rand::rng().random_range(0..=max);
-        self.pause(Duration::from_millis(first)).await;
-        while !self.stopping() {
+        let gone = || self.stopping() || leave.load(Ordering::SeqCst);
+        let first = rand::rng().random_range(0..=self.think().1);
+        self.pause(Duration::from_millis(first), &leave).await;
+        while !gone() {
             self.act(&who, Instant::now()).await?;
+            let (min, max) = self.think();
             let think = rand::rng().random_range(min..=max);
-            self.pause(Duration::from_millis(think)).await;
+            self.pause(Duration::from_millis(think), &leave).await;
         }
         Ok(())
     }
@@ -745,7 +833,7 @@ impl Pod {
 
     async fn load_view(&self) -> trademaster_domain::Result<View> {
         let db = trademaster_pg::error::map_sqlx_error;
-        let players: Vec<String> = self.my_players().map(player).collect();
+        let players: Vec<String> = self.my_players().into_iter().map(player).collect();
         let (mut tx, _) = self.econ.begin_read_tx().await?;
         let items: Vec<(Uuid, String, String)> = stmt::query_as(&self.econ.sql(
             "SELECT instance_id, account_id, template_id FROM {{S}}.item_instances \

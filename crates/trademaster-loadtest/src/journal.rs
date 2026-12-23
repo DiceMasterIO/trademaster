@@ -125,7 +125,8 @@ fn render(entry: &Entry) -> Result<String> {
     })
 }
 
-fn parse(line: &str) -> Result<Entry> {
+/// Parses one complete line without its line break.
+pub fn parse(line: &str) -> Result<Entry> {
     let mut parts = line.splitn(2, '\t');
     let kind = parts.next().unwrap_or_default();
     let rest = parts.next().unwrap_or_default();
@@ -227,21 +228,24 @@ pub fn file_name(slot: usize, generation: u32) -> String {
     format!("pod-{slot}-{generation}.journal")
 }
 
-/// Calls of `slot` that were announced but never answered, in the order they were made.
+/// Calls of `slot` that were announced but never answered, in the order they were made. The
+/// answer may be in the journal of another slot that took the players over.
 pub fn unanswered(dir: &Path, slot: usize) -> Result<Vec<(String, Op)>> {
     let mut open: HashMap<String, (usize, Op)> = HashMap::new();
     let mut order = 0;
     for path in list(dir, Some(slot))? {
         read(&path, |entry| {
-            match entry {
-                Entry::Intent { key, op } => {
-                    order += 1;
-                    open.insert(key, (order, op));
-                }
-                Entry::Final { key, .. } => {
-                    open.remove(&key);
-                }
-                _ => {}
+            if let Entry::Intent { key, op } = entry {
+                order += 1;
+                open.insert(key, (order, op));
+            }
+            Ok(())
+        })?;
+    }
+    for path in list(dir, None)? {
+        read(&path, |entry| {
+            if let Entry::Final { key, .. } = entry {
+                open.remove(&key);
             }
             Ok(())
         })?;
@@ -293,6 +297,19 @@ mod tests {
         let keys: Vec<&str> = open.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["a", "c"]);
         assert!(unanswered(&dir, 2).unwrap().is_empty());
+        let other = Journal::create(&dir.join(file_name(0, 0))).unwrap();
+        other
+            .write(&Entry::Final {
+                key: "a".to_string(),
+                timing: Timing {
+                    at_ms: 9,
+                    took: None,
+                    retries: 0,
+                },
+                outcome: Outcome::Refused("NotFound".to_string()),
+            })
+            .unwrap();
+        assert_eq!(unanswered(&dir, 1).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

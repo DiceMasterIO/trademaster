@@ -150,14 +150,21 @@ impl Model {
     pub fn read_journals(&mut self, dir: &Path, mut also: impl FnMut(&str, &Entry)) -> Result<()> {
         let mut open: HashMap<String, Op> = HashMap::new();
         let mut on_listings = Vec::new();
+        // First, because a call may be answered in the journal of another server.
+        for path in journal::list(dir, None)? {
+            journal::read(&path, |entry| {
+                if let Entry::Intent { key, op } = entry {
+                    open.insert(key, op);
+                }
+                Ok(())
+            })
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        }
         for path in journal::list(dir, None)? {
             journal::read(&path, |entry| {
                 let mut name = "";
-                match &entry {
-                    Entry::Intent { key, op } => {
-                        open.insert(key.clone(), op.clone());
-                    }
-                    Entry::Final { key, outcome, .. } => match open.remove(key) {
+                if let Entry::Final { key, outcome, .. } = &entry {
+                    match open.remove(key) {
                         None => self.problems.push(format!("two answers for call {key}")),
                         Some(op) => {
                             name = op.name();
@@ -176,8 +183,7 @@ impl Model {
                                 }
                             }
                         }
-                    },
-                    _ => {}
+                    }
                 }
                 also(name, &entry);
                 Ok(())

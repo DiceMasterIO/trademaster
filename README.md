@@ -905,6 +905,7 @@ evaluation, the CLI, and the two language bindings in separate crates:
 | [`trademaster-cli`](crates/trademaster-cli) | Admin, forensic debugging, LiveOps, and archival binary |
 | [`trademaster-py`](crates/trademaster-py) | `PyO3` (`abi3-py39`) + `Maturin` Python extension and `.pyi` stubs |
 | [`trademaster-loadtest`](crates/trademaster-loadtest) | Load and crash test with several processes, see [docs/load-testing.md](docs/load-testing.md); not published |
+| [`trademaster-demo`](crates/trademaster-demo) | Interactive demo and film with simulated players, attacks and crashes (`demo/run.sh`), see [docs/demo.md](docs/demo.md); not published |
 | [`trademaster-js`](crates/trademaster-js) | `NAPI-RS` v3 Node.js / Bun native addon, `index.d.ts`, and 5-target npm staging |
 
 Run the local checks:

@@ -1,0 +1,11 @@
+Tobin is a traveller, and he wants that sword. <break time="1.2s" />
+
+They open a trade. Mira puts in Greywake. Tobin offers four hundred gold. Mira is happy, and confirms. <break time="1.2s" />
+
+Now watch the oldest trick in the book. Just before the end, Tobin lowers his offer to forty. <break time="1.2s" />
+
+Mira's confirmation is gone at once. Every change to a deal clears both confirmations. <break time="1.2s" />
+
+Tobin tries to push the old deal through anyway. TradeMaster says no, and tells the game exactly why. <break time="1.2s" />
+
+So he puts the four hundred back. Both say yes, and sword and gold change hands in the same instant.

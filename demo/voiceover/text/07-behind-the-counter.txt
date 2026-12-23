@@ -1,0 +1,13 @@
+Now let's step behind the counter, to the people who run the game. <break time="1.2s" />
+
+Every item remembers its whole life. Here is Greywake: forged by Mira, sold to Tobin, won by Isolde. <break time="1.2s" />
+
+If a balance bug shows up at three in the morning, you can freeze one kind of item, or pause all trading, while everything else keeps running. <break time="1.2s" />
+
+If a payment is reversed by the bank, the gems it paid for are taken back. <break time="1.2s" />
+
+If a player asks to be forgotten, their name is removed, and the books still add up. <break time="1.2s" />
+
+And everything that happens is also an event your other systems can read, for quests, mail, or statistics. <break time="1.2s" />
+
+You can do all of this from Rust, from Node, or from Python.
