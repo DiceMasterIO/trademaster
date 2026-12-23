@@ -107,7 +107,7 @@ impl PruneStep {
             sql: "WITH v AS MATERIALIZED (SELECT c.account_key FROM {{S}}.currency_accounts c \
                          CROSS JOIN LATERAL regexp_match(c.account_key, \
                              ':(trade|auction_bid|auction_deposit|auction_payout):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[^:]*$') AS k(part) \
-                         WHERE c.account_id = 'escrow' AND c.balance = 0 \
+                         WHERE c.account_id = 'escrow' AND c.created_at < $1 AND c.balance = 0 \
                            AND CASE WHEN k.part[1] = 'trade' THEN EXISTS ( \
                                    SELECT 1 FROM {{S}}.trade_sessions t \
                                    WHERE t.trade_id = k.part[2]::UUID \
@@ -118,7 +118,7 @@ impl PruneStep {
                                      AND a.status <> 'active' AND a.payout_status <> 'held' \
                                      AND a.closed_at < $1) \
                                END \
-                         ORDER BY c.account_key \
+                         ORDER BY c.created_at \
                          LIMIT $2 FOR UPDATE OF c SKIP LOCKED) \
                   DELETE FROM {{S}}.currency_accounts d USING v \
                   WHERE d.account_key = v.account_key AND d.balance = 0",

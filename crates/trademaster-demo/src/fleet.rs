@@ -61,6 +61,9 @@ impl Drop for Server {
 struct Ambush {
     slot: usize,
     pid: u32,
+    /// How long the trade is to have been on its way: long enough that nobody can tell whether
+    /// the database has carried it out.
+    in_flight: Duration,
 }
 
 /// What the journals said so far.
@@ -295,7 +298,11 @@ impl Fleet {
         {
             let mut seen = lock(&self.seen);
             seen.struck = None;
-            seen.ambush = Some(Ambush { slot, pid });
+            seen.ambush = Some(Ambush {
+                slot,
+                pid,
+                in_flight: Duration::from_millis(24),
+            });
         }
         let mut server = self
             .servers
@@ -371,16 +378,16 @@ impl Drop for Fleet {
     }
 }
 
-/// How long a trade has been on its way when its server dies: long enough that nobody can tell
-/// whether the database has carried it out.
-const IN_FLIGHT: Duration = Duration::from_millis(24);
-
-/// Kills the server if the trade `key` still has no answer, or waits for the next trade.
+/// Kills the server if the trade `key` still has no answer, or waits for the next trade, for
+/// which it is quicker: on a fast machine trades are answered within a few milliseconds.
 fn strike(seen: &Mutex<Seen>, ambush: Ambush, key: &str) {
-    std::thread::sleep(IN_FLIGHT);
+    std::thread::sleep(ambush.in_flight);
     let mut seen = lock(seen);
     if !seen.open.contains_key(key) {
-        seen.ambush = Some(ambush);
+        seen.ambush = Some(Ambush {
+            in_flight: ambush.in_flight * 2 / 3,
+            ..ambush
+        });
         return;
     }
     let done = Command::new("kill")

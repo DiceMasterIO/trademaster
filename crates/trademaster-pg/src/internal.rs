@@ -227,6 +227,19 @@ impl PgEconomy {
             .await
     }
 
+    /// Like [`Self::begin_read_tx`] with the maintenance statement timeout, for reads that are
+    /// part of a migration or of maintenance.
+    pub(crate) async fn begin_maintenance_read_tx(
+        &self,
+    ) -> TxResult<(Transaction<'static, Postgres>, DateTime<Utc>)> {
+        self.begin_with(
+            "BEGIN READ ONLY",
+            self.config.maintenance_statement_timeout_ms,
+            None,
+        )
+        .await
+    }
+
     /// Like [`Self::begin_tx`] with the maintenance statement timeout.
     #[doc(hidden)]
     pub async fn begin_maintenance_tx(

@@ -73,7 +73,7 @@ impl PgEconomy {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> TxResult<Vec<(String, DateTime<Utc>, String)>> {
-        let (mut tx, now) = self.begin_read_tx().await?;
+        let (mut tx, now) = self.begin_maintenance_read_tx().await?;
         // A past week older than every attached one was detached and dropped, possibly by a
         // release that kept no record of it. No new entry can belong there.
         let rows = stmt::query(&self.sql(
@@ -145,7 +145,7 @@ impl PgEconomy {
     }
 
     async fn unindexed_partitions(&self, now: DateTime<Utc>) -> TxResult<Vec<UnindexedPartition>> {
-        let (mut tx, _) = self.begin_read_tx().await?;
+        let (mut tx, _) = self.begin_maintenance_read_tx().await?;
         let rows = stmt::query(
             "SELECT child.relname::TEXT AS partition_name, parent_index.relname::TEXT AS parent_index, \
                     right(child.relname, 7) >= to_char($2 AT TIME ZONE 'UTC', 'IYYY\"w\"IW') AS live \
@@ -270,7 +270,7 @@ impl PgEconomy {
     async fn refuse_archived_week(&self, now: DateTime<Utc>) -> Result<()> {
         let archived: Option<String> = Box::pin(self
             .execute_with_retries(|_| async move {
-                let (mut tx, _) = self.begin_read_tx().await?;
+                let (mut tx, _) = self.begin_maintenance_read_tx().await?;
                 let exists: bool = stmt::query_scalar(
                     &self.sql("SELECT to_regclass('{{S}}.archived_partitions') IS NOT NULL"),
                 )

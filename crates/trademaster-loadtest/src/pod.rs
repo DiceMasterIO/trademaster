@@ -965,7 +965,10 @@ fn describe(op: &Op, err: &EconomyError) -> String {
     // Under faults, a short auction may be over before the call to post it gets through.
     let too_late = matches!(op, Op::Post { expires_at, .. } if *expires_at <= Utc::now())
         && err.code() == "InvalidInput";
-    if too_late || op.may_be_refused_with(err.code()) {
+    // Players forget a listing when they cancel it, and may still find it in an old search.
+    let own_listing = matches!(op, Op::Bid { .. } | Op::Buyout { .. })
+        && matches!(err, EconomyError::InvalidInput { reason, .. } if reason.starts_with("seller cannot"));
+    if too_late || own_listing || op.may_be_refused_with(err.code()) {
         err.code().to_string()
     } else {
         format!(

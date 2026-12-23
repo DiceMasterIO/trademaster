@@ -433,7 +433,7 @@ impl SweeperOps<'_> {
     /// Lists all detached weekly partition tables currently residing in the configured schema
     /// (enabling crash-resumable export and cleanup).
     pub async fn list_detached_partitions(&self) -> Result<Vec<String>> {
-        let (mut tx, _) = self.engine.begin_read_tx().await?;
+        let (mut tx, _) = self.engine.begin_maintenance_read_tx().await?;
         let rows = stmt::query(
             "SELECT c.relname AS table_name \
              FROM pg_class c \
@@ -485,7 +485,7 @@ impl SweeperOps<'_> {
         let expired: Vec<String> = self
             .engine
             .execute_with_retries(|_| async move {
-                let (mut tx, now) = self.engine.begin_read_tx().await?;
+                let (mut tx, now) = self.engine.begin_maintenance_read_tx().await?;
                 let cutoff = Duration::try_days(retention_days)
                     .and_then(|kept| now.checked_sub_signed(kept))
                     .ok_or_else(|| EconomyError::InvalidInput {
@@ -947,7 +947,7 @@ impl SweeperOps<'_> {
         let pending: Vec<(String, String)> = self
             .engine
             .execute_with_retries(|_| async move {
-                let (mut tx, _) = self.engine.begin_read_tx().await?;
+                let (mut tx, _) = self.engine.begin_maintenance_read_tx().await?;
                 let pending = stmt::query_as(&self.engine.sql(
                     "SELECT partition_name, manifest_path FROM {{S}}.archived_partitions \
                      WHERE dropped_at IS NOT NULL AND manifest_final_at IS NULL \

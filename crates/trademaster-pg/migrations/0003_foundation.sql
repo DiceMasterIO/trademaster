@@ -361,9 +361,13 @@ $$;
 -- ---------------------------------------------------------------------------------------
 
 CREATE INDEX idx_rejected_attempts_occurred_at ON {{S}}.rejected_attempts (occurred_at);
--- balance is deliberately not in the predicate: that would disable HOT updates for wallets.
+-- Lets retention pass over the escrow accounts of recent trades and auctions, which are nearly
+-- all of them. balance is deliberately not in the predicate: that would disable HOT updates for
+-- wallets. Accounts from before this version count as created now.
+ALTER TABLE {{S}}.currency_accounts
+    ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 CREATE INDEX idx_currency_accounts_escrow
-    ON {{S}}.currency_accounts (account_key) WHERE account_id = 'escrow';
+    ON {{S}}.currency_accounts (created_at) WHERE account_id = 'escrow';
 
 -- ---------------------------------------------------------------------------------------
 -- Engine secrets

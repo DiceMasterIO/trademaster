@@ -7,11 +7,13 @@ const PARTITIONED_TABLES: [&str; 3] = ["ledger_entries", "economy_event_log", "e
 /// Returns `true` for PostgreSQL SQLSTATE codes that are safe to retry transparently:
 /// - `40001`: serialization_failure
 /// - `40P01`: deadlock_detected
+/// - `53200`: out_of_memory, which is how a full lock table is reported
 pub fn is_transient_sqlx_error(err: &sqlx::Error) -> bool {
     if let sqlx::Error::Database(db_err) = err
         && let Some(code) = db_err.code()
     {
-        return code == "40001" || code == "40P01";
+        // Serialization failure, deadlock, and no room left in the table of locks.
+        return matches!(code.as_ref(), "40001" | "40P01" | "53200");
     }
     false
 }

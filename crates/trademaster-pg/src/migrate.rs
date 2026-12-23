@@ -135,7 +135,7 @@ pub async fn run_migrations_up_to(
 
     let mut applied = engine
         .execute_with_retries(|_| async {
-            let (mut tx, _) = engine.begin_read_tx().await?;
+            let (mut tx, _) = engine.begin_maintenance_read_tx().await?;
             let applied = engine.applied_versions_in_tx(&mut tx).await?;
             tx.commit().await?;
             Ok(applied)
