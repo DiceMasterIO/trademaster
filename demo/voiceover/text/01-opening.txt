@@ -1,0 +1,9 @@
+Every online game has a moment like this one. Two players, one sword, and a deal. <break time="1.2s" />
+
+It looks simple. Take the sword from her, give it to him, move the gold the other way. <break time="1.2s" />
+
+But thousands of people are doing it at once. Servers crash. Connections drop. And some players are trying to cheat. <break time="1.2s" />
+
+This is TradeMaster. It is the trading and economy backend for online games. You add it to your game server, and it takes care of who owns what. <break time="1.2s" />
+
+First, let's see what it does. Then we'll try to break it.

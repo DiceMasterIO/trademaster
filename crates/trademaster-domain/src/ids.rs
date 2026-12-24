@@ -2,7 +2,8 @@
 
 use crate::error::{EconomyError, Result};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,31 +112,85 @@ macro_rules! define_uuid_id {
     };
 }
 
+/// Rejects text containing NUL, which PostgreSQL `TEXT` and `JSONB` cannot store.
+pub fn reject_nul(field: &str, text: &str) -> Result<()> {
+    if text.contains('\0') {
+        return Err(EconomyError::InvalidInput {
+            field: field.to_string(),
+            reason: "must not contain NUL characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+thread_local! {
+    static READING_STORED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `read`, in which identifiers are deserialized as [`from_stored`](AccountId::from_stored)
+/// reads them, for JSON that an earlier release may have written.
+#[doc(hidden)]
+pub fn reading_stored<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READING_STORED.set(self.0);
+        }
+    }
+    let _restore = Restore(READING_STORED.replace(true));
+    read()
+}
+
 macro_rules! define_string_id {
     ($(#[$meta:meta])* $name:ident, $max_len:expr) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                if READING_STORED.get() { Self::from_stored(raw) } else { Self::new(raw) }
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+
         impl $name {
-            /// Validates and constructs a non-empty bounded identifier.
+            /// Reads an identifier back from where it was stored.
+            ///
+            /// Release 1.0.0 could store one with surrounding whitespace. It is left out here, as
+            /// that release did when reading, while [`Self::new`] refuses it.
+            #[doc(hidden)]
+            pub fn from_stored(raw: impl AsRef<str>) -> Result<Self> {
+                Self::new(raw.as_ref().trim())
+            }
+
+            /// Validates and constructs a non-empty bounded identifier without NUL characters or
+            /// surrounding whitespace.
             pub fn new(raw: impl Into<String>) -> Result<Self> {
                 let value = raw.into();
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
+                if value.trim().is_empty() {
                     return Err(EconomyError::InvalidInput {
                         field: stringify!($name).to_string(),
                         reason: "must not be empty".to_string(),
                     });
                 }
-                if trimmed.len() > $max_len {
+                // Removing it would make one owner of two players whose ids the game tells apart.
+                if value.trim().len() != value.len() {
+                    return Err(EconomyError::InvalidInput {
+                        field: stringify!($name).to_string(),
+                        reason: "must not begin or end with whitespace".to_string(),
+                    });
+                }
+                if value.len() > $max_len {
                     return Err(EconomyError::InvalidInput {
                         field: stringify!($name).to_string(),
                         reason: format!("exceeds maximum length of {}", $max_len),
                     });
                 }
-                Ok(Self(trimmed.to_string()))
+                reject_nul(stringify!($name), &value)?;
+                Ok(Self(value))
             }
 
             /// Returns the underlying string slice.

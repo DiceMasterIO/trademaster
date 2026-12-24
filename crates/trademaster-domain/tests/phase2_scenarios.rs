@@ -266,6 +266,7 @@ fn auction_house_soft_close_deposits_tax_delayed_payout_and_debug_listing() {
         max_buyout_price: Some(4_000),
         metadata_contains: Some(json!({"rarity": "mythic"})),
         limit: 10,
+        after: None,
     });
     assert_eq!(found.len(), 1);
 

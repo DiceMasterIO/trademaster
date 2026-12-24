@@ -1,0 +1,22 @@
+# Edit the image below, create the Secret (secret.example.yaml) and set the PostgreSQL address in
+# pgbouncer.ini and network-policy.yaml. See docs/kubernetes.md for the rollout order.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: trademaster
+resources:
+  - namespace.yaml
+  - migrate-job.yaml
+  - worker.yaml
+  - pgbouncer.yaml
+  - disruption-budgets.yaml
+  - network-policy.yaml
+configMapGenerator:
+  - name: trademaster-pgbouncer
+    files:
+      - pgbouncer.ini
+images:
+  # Nothing publishes this image: build deploy/Dockerfile, push it, and name it here,
+  # preferably by digest.
+  - name: trademaster-cli
+    newName: trademaster-cli
+    newTag: "1.0.0"

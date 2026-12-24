@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     econ.migrate().await?;
 
     // Studio-owned sidecar table updated atomically inside Trademaster's locked trade transaction.
-    sqlx::query(&format!(
+    sqlx::raw_sql(&format!(
         "CREATE TABLE IF NOT EXISTS {schema}.studio_trade_receipts (
             trade_id UUID PRIMARY KEY,
             item_count INT NOT NULL,
@@ -152,11 +152,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &IdempotencyKey::new("ex1_commit")?,
             async move |conn, session, locked_items| {
                 let count = i32::try_from(locked_items.len()).unwrap_or(0);
-                sqlx::query(&format!(
-                    "INSERT INTO {schema_for_hook}.studio_trade_receipts (trade_id, item_count) VALUES ($1, $2)"
+                // `persistent(false)` keeps host SQL compatible with transaction pooling: sqlx
+                // would otherwise leave a named prepared statement on the server connection.
+                sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+                    "INSERT INTO {schema_for_hook}.studio_trade_receipts (trade_id, item_count) "
                 ))
-                .bind(session.trade_id.as_uuid())
-                .bind(count)
+                .push_values([(session.trade_id.as_uuid(), count)], |mut row, (id, n)| {
+                    row.push_bind(id).push_bind(n);
+                })
+                .build()
+                .persistent(false)
                 .execute(conn)
                 .await
                 .map_err(|e| trademaster_domain::EconomyError::Internal {
@@ -181,7 +186,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         report.violations.len()
     );
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await?;
     Ok(())

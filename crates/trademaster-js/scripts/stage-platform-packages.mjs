@@ -123,12 +123,7 @@ export function stagePlatformPackages(stagingDir, options = {}) {
       `# ${pkgName}\n\nPrebuilt \`${meta.triple}\` native binary for [\`trademaster\`](https://www.npmjs.com/package/trademaster).\n`,
       'utf8',
     );
-    for (const lic of ['LICENSE']) {
-      const src = path.join(repoRoot, lic);
-      if (fs.existsSync(src)) {
-        fs.copyFileSync(src, path.join(pkgDir, lic));
-      }
-    }
+    fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(pkgDir, 'LICENSE'));
 
     staged.push({
       name: pkgName,

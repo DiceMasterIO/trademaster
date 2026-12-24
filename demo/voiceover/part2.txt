@@ -1,0 +1,85 @@
+Here is a question that keeps server programmers awake. You send a payment, and the reply never comes. Did it go through? <break time="1.2s" />
+
+If you don't send it again, the player may lose their purchase. If you do, they may pay twice. <break time="1.2s" />
+
+With TradeMaster, every request carries its own key. So just send it again. <break time="1.2s" />
+
+We send this one five times. It is paid once, and every time you get the same answer. <break time="1.2s" />
+
+And if somebody uses that key for a different payment, it is refused. <break time="2.5s" />
+
+Now let's break something bigger. This town is a game server, full of players in the middle of trades. <break time="1.2s" />
+
+And we kill it. No warning, no shutdown. <break time="1.2s" />
+
+Its players move to the other servers, and the same requests are sent again. <break time="1.2s" />
+
+Each of those trades either happened completely, or not at all. When it is sent again, it counts once. <break time="1.2s" />
+
+Nothing was half finished. The counters have not moved. <break time="2.5s" />
+
+That was one server. But what about the vault itself? <break time="1.2s" />
+
+We kill the database, while everybody is trading. <break time="1.2s" />
+
+Until it is back, nobody can trade. The game servers don't fall over. They wait, and they try again. <break time="1.2s" />
+
+Then Postgres comes back, and reads its own journal. <break time="1.2s" />
+
+Every single trade that was ever confirmed to a player is still there. <break time="2.5s" />
+
+Not every shutdown is an accident. Sometimes you just want to ship an update. <break time="1.2s" />
+
+So we replace every game server, one after another, while people keep trading. No maintenance window. <break time="2.5s" />
+
+Now for a quieter kind of trouble: people selling gold for real money. <break time="1.2s" />
+
+A common trick is to buy something worthless for a fortune. Here, one of them pays more than twenty times the going price, right past the cheaper offers. <break time="1.2s" />
+
+TradeMaster notices, and holds the money back for a day, so a person can take a look. <break time="1.2s" />
+
+It also sees gold going round in circles, from one account to the next, and back to the first. <break time="1.2s" />
+
+Nobody gets banned by a machine, unless you ask for that. Your team gets the evidence, and decides. <break time="2.5s" />
+
+Which brings us back to Greywake. <break time="1.2s" />
+
+The friend sells it to Tobin. Tobin has no idea, and sells it on to Mira. <break time="1.2s" />
+
+A game master wants to undo the theft. But if you only undo the first step, Mira loses her gold for a sword she bought honestly. So that is refused. <break time="1.2s" />
+
+Instead, it is undone from the newest step to the oldest. <break time="1.2s" />
+
+Mira has her gold back. Tobin has his. And Greywake is home with Isolde. <break time="2.5s" />
+
+What happens when your game grows? <break time="1.2s" />
+
+You add game servers. They keep nothing important to themselves, so you can start as many as you need. <break time="1.2s" />
+
+They all share one database, and that is the honest limit. We show you what we measured, on the machine we measured it on. <break time="1.2s" />
+
+And when one is not enough, each world of your game can have its own. <break time="2.5s" />
+
+You have been looking at two zeros for a while now. You should not trust them just because we say so. <break time="1.2s" />
+
+So let's cheat. First we try to rewrite the history of the ledger. The database refuses. <break time="1.2s" />
+
+Then we go around TradeMaster, straight into the database, and give someone a million gold. <break time="1.2s" />
+
+There. The counter jumps, and the audit points at the exact wallet. <break time="1.2s" />
+
+We take it back out, and it returns to zero. <break time="2.5s" />
+
+Now we stop the world. <break time="1.2s" />
+
+Every game server kept notes of what each player was told. We compare all of them with the database, coin by coin, sword by sword. <break time="1.2s" />
+
+Nothing is missing. Nothing exists twice. <break time="2.5s" />
+
+TradeMaster is open source, and free to use. It runs on the Postgres you probably have already. <break time="1.2s" />
+
+It is young. It has not run in a live game yet, and we won't pretend that it has. <break time="1.2s" />
+
+So don't take our word for it. This whole demo is one command. Run it on your own machine, and try to break it yourself. <break time="1.2s" />
+
+And if you do break it, we would really like to know how.

@@ -784,7 +784,7 @@ fn scenario_high_stakes_p2p_barter_hall_anti_scam_and_lineage_tracing() {
 
     // 6. Forensic audit: debug_trade includes TradeOpened, TradeRevisionBumped, TradeUnconfirmed,
     //    rejected StaleTradeRevision, rejected InvalidTradeState, and TradeCommitted;
-    //    trace_item on rune_bundle shows ItemSplit -> TradeItemAdded -> TradeCommitted!
+    //    trace_item on rune_bundle shows ItemMinted -> ItemSplit -> TradeItemAdded -> TradeCommitted!
     let t_page = world
         .engine
         .debug()
@@ -819,6 +819,8 @@ fn scenario_high_stakes_p2p_barter_hall_anti_scam_and_lineage_tracing() {
     assert_eq!(
         rune_ev_types,
         vec![
+            // Of the stack it was split from.
+            EventType::ItemMinted,
             EventType::ItemSplit,
             EventType::TradeItemAdded,
             EventType::TradeCommitted,

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>TradeMaster, live</title>
+<link rel="icon" href="/mark.svg">
+<style>
+@font-face { font-family: Text; src: url(/fonts/text.ttf); font-weight: 400 }
+@font-face { font-family: Text; src: url(/fonts/text-medium.ttf); font-weight: 500 }
+@font-face { font-family: Display; src: url(/fonts/display.ttf); font-weight: 500 }
+@font-face { font-family: Code; src: url(/fonts/code.ttf); font-weight: 400 }
+* { box-sizing: border-box }
+body { margin: 0; color-scheme: dark; background: #05080a; color: #efe8da; font: 16px/1.4 Text, sans-serif; overflow: hidden; height: 100vh }
+#stage { position: absolute; inset: 0; display: grid; place-items: center }
+canvas { display: block; width: min(100%, 177.78vh); height: auto }
+body:has(nav.open) #stage { left: 330px }
+nav { position: absolute; left: 0; top: 0; bottom: 0; width: 330px; padding: 24px; overflow: auto; background: #0b1013ee; transform: translateX(-318px); transition: transform .2s; z-index: 2 }
+nav:hover, nav:focus-within, nav.open { transform: none }
+nav h1 { font: 500 22px Display; margin: 0 0 4px }
+nav p { margin: 0 0 16px; color: #b8b2a5 }
+nav button { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; text-align: left; font: 16px Text; color: inherit; background: #182025; border: 1px solid #39434a; border-radius: 4px; cursor: pointer }
+nav button:hover:not(:disabled), nav button:focus-visible { border-color: #e0b056 }
+nav button:disabled { opacity: .45; cursor: default }
+nav .film { margin-top: -4px; margin-bottom: 14px; background: none; border: 0; padding: 0 12px; color: #e0b056 }
+</style>
+<div id="stage"><canvas id="view" width="1920" height="1080" aria-label="Live view of the simulated world"></canvas></div>
+<nav id="menu" hidden></nav>
+<script type="module" src="/main.js"></script>
+</html>

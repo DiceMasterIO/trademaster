@@ -3,16 +3,16 @@
 
 use crate::internal::{TxFailure, decode_currency_row};
 use crate::player::PlayerOps;
+use crate::stmt;
 use rand::Rng;
-use serde_json::{Value, json};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
 use trademaster_domain::{
-    CraftRequest, CraftResult, CurrencyAccount, CurrencyBucket, CurrencyId, CurrencyPosting,
-    EconomyError, EntityRef, EntityType, EventSource, EventType, IdempotencyKey, InstanceId,
-    ItemInstance, PreparedCraftToken, Result, checked_add_i64, item_event_snapshot,
-    plan_multi_stack_consumption, plan_spend_split, system_sink_stripe,
-    validate_new_or_growing_stack,
+    CraftConsumedItem, CraftEventSnapshot, CraftFeePostings, CraftRequest, CraftResult,
+    CurrencyAccount, CurrencyBucket, CurrencyId, CurrencyPosting, EconomyError, EntityRef,
+    EntityType, EventSource, EventType, IdempotencyKey, InstanceId, ItemInstance, ItemSnapshot,
+    PreparedCraftToken, Result, checked_add_i64, plan_multi_stack_consumption, plan_spend_split,
+    system_sink_stripe, validate_new_or_growing_stack,
 };
 
 impl PlayerOps<'_> {
@@ -24,7 +24,7 @@ impl PlayerOps<'_> {
         request: &CraftRequest,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CraftResult> {
-        self.craft_with_hook(request, idempotency_key, async |_, _, _| Ok(()))
+        self.craft_with_hook_inner(request, None, idempotency_key, async |_, _, _| Ok(()))
             .await
     }
 
@@ -32,6 +32,11 @@ impl PlayerOps<'_> {
     /// hook INSIDE the locked PostgreSQL transaction (zero TOCTOU against studio sidecar tables).
     ///
     /// If `hook` returns `Err(e)`, the entire transaction rolls back cleanly.
+    ///
+    /// The hook can run more than once: when PostgreSQL reports a deadlock or serialization
+    /// failure, the transaction rolls back and is repeated from the start. Everything written
+    /// through the given connection rolls back too, so keep the effects there; anything else
+    /// (network calls, files, in-memory state) must tolerate being repeated or undone.
     pub async fn craft_with_hook<F>(
         &self,
         request: &CraftRequest,
@@ -45,6 +50,7 @@ impl PlayerOps<'_> {
             &BTreeMap<InstanceId, ItemInstance>,
         ) -> Result<()>,
     {
+        self.engine.prepare_partitions_for_hook().await;
         self.craft_with_hook_inner(request, None, idempotency_key, hook)
             .await
     }
@@ -81,6 +87,9 @@ impl PlayerOps<'_> {
                 |mut tx, now, tx_id, corr| async move {
                     if let Some(tok) = prepared_token {
                         tok.ensure_valid_at(now)?;
+                        self.engine
+                            .spend_token_in_tx(&mut tx, tok.token_id, tok.expires_at)
+                            .await?;
                     }
                     // Validate uniqueness across input stacks and catalysts.
                     let mut all_item_ids: Vec<InstanceId> = Vec::new();
@@ -131,6 +140,22 @@ impl PlayerOps<'_> {
                         .engine
                         .lock_items_ordered_in_tx(&mut tx, &request.realm_id, &all_item_ids)
                         .await?;
+
+                    for (&iid, &expected) in
+                        prepared_token.into_iter().flat_map(|t| &t.item_versions)
+                    {
+                        let item = locked_items.get(&iid).ok_or_else(|| EconomyError::NotFound {
+                            entity_type: "item".to_string(),
+                            entity_id: iid.to_string(),
+                        })?;
+                        if item.version != expected {
+                            return Err(TxFailure::Domain(EconomyError::StaleVersion {
+                                entity_id: iid.to_string(),
+                                expected,
+                                actual: item.version,
+                            }));
+                        }
+                    }
 
                     for cat in &request.catalysts {
                         let item = locked_items.get(&cat.instance_id).ok_or_else(|| {
@@ -232,6 +257,7 @@ impl PlayerOps<'_> {
                     }
 
                     let mut all_postings = Vec::new();
+                    let mut fee_postings = Vec::with_capacity(request.currency_fees.len());
                     if !request.currency_fees.is_empty() {
                         let cur_list: Vec<&str> =
                             fee_currencies.iter().map(CurrencyId::as_str).collect();
@@ -243,7 +269,7 @@ impl PlayerOps<'_> {
                                AND character_id IS NOT DISTINCT FROM $3 \
                                AND currency_id = ANY($4)",
                         );
-                        for row in sqlx::query(&find_sql)
+                        for row in stmt::query(&find_sql)
                             .bind(request.realm_id.as_str())
                             .bind(&owner_str)
                             .bind(request.character_id.as_ref().map(trademaster_domain::CharacterId::as_str))
@@ -263,7 +289,7 @@ impl PlayerOps<'_> {
                              FOR UPDATE",
                         );
                         let mut locked_accts: BTreeMap<String, CurrencyAccount> = BTreeMap::new();
-                        for row in sqlx::query(&lock_sql)
+                        for row in stmt::query(&lock_sql)
                             .bind(&sorted_keys)
                             .fetch_all(&mut *tx)
                             .await?
@@ -314,7 +340,11 @@ impl PlayerOps<'_> {
                                 account_key: sink_key,
                                 delta: fee.amount,
                             });
-                            all_postings.extend(postings.clone());
+                            all_postings.extend(postings.iter().cloned());
+                            fee_postings.push(CraftFeePostings {
+                                currency_id: fee.currency_id.clone(),
+                                postings: postings.clone(),
+                            });
                             batches.push((fee.currency_id.clone(), postings));
                         }
 
@@ -350,6 +380,7 @@ impl PlayerOps<'_> {
                          WHERE instance_id = $1",
                     );
                     let mut entity_refs = vec![EntityRef::new(EntityType::Account, owner_str.clone())];
+                    let mut consumed_items = Vec::with_capacity(consumption_plans.len());
                     for plan in &consumption_plans {
                         entity_refs
                             .push(EntityRef::new(EntityType::Item, plan.instance_id.to_string()));
@@ -359,14 +390,19 @@ impl PlayerOps<'_> {
                                     &mut tx, orig, subj, tx_id, corr, now,
                                 )
                                 .await?;
+                            consumed_items.push(CraftConsumedItem {
+                                item: ItemSnapshot::new(orig, subj),
+                                consumed_quantity: plan.consume_qty,
+                                remaining_quantity: plan.remaining_qty,
+                            });
                         }
                         if plan.remaining_qty == 0 {
-                            sqlx::query(&del_sql)
+                            stmt::query(&del_sql)
                                 .bind(plan.instance_id.as_uuid())
                                 .execute(&mut *tx)
                                 .await?;
                         } else {
-                            sqlx::query(&upd_sql)
+                            stmt::query(&upd_sql)
                                 .bind(plan.instance_id.as_uuid())
                                 .bind(plan.remaining_qty)
                                 .execute(&mut *tx)
@@ -384,7 +420,7 @@ impl PlayerOps<'_> {
                     let mut minted_outputs = Vec::with_capacity(resolved_outputs.len());
                     for (out, binding) in resolved_outputs {
                         let iid = InstanceId::new_v7(now);
-                        sqlx::query(&ins_sql)
+                        stmt::query(&ins_sql)
                             .bind(iid.as_uuid())
                             .bind(request.realm_id.as_str())
                             .bind(out.template_id.as_str())
@@ -413,10 +449,22 @@ impl PlayerOps<'_> {
                         minted_outputs.push(item);
                     }
 
-                    let output_snaps: Vec<Value> = minted_outputs
-                        .iter()
-                        .map(|it| item_event_snapshot(it, subj))
-                        .collect();
+                    let snapshot = CraftEventSnapshot {
+                        recipe_id: request.recipe_id.clone(),
+                        rng_seed: request.rng_seed.clone(),
+                        consumed: consumption_plans.clone(),
+                        minted_outputs: minted_outputs
+                            .iter()
+                            .map(|item| ItemSnapshot::new(item, subj))
+                            .collect(),
+                        currency_postings: all_postings.clone(),
+                        consumed_items: Some(consumed_items),
+                        currency_fees: Some(fee_postings),
+                    };
+                    let state_after =
+                        serde_json::to_value(&snapshot).map_err(|e| EconomyError::Internal {
+                            message: format!("failed to encode craft event: {e}"),
+                        })?;
                     self.engine
                         .append_event_in_tx(
                             &mut tx,
@@ -431,13 +479,7 @@ impl PlayerOps<'_> {
                             EventType::ItemCrafted,
                             Some(&request.recipe_id),
                             None,
-                            Some(json!({
-                                "recipe_id": &request.recipe_id,
-                                "rng_seed": &request.rng_seed,
-                                "consumed": &consumption_plans,
-                                "minted_outputs": output_snaps,
-                                "currency_postings": &all_postings,
-                            })),
+                            Some(state_after),
                             &entity_refs,
                             now,
                         )
@@ -488,13 +530,16 @@ impl PlayerOps<'_> {
             item.ensure_unlocked(now)?;
             versions.insert(cat.instance_id, item.version);
         }
-        Ok(PreparedCraftToken {
-            token_id: trademaster_domain::PreparedTokenId::new_v7(now),
-            request,
-            item_versions: versions,
-            issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+        self.engine
+            .sign_token(PreparedCraftToken {
+                token_id: trademaster_domain::PreparedTokenId::new_v7(now),
+                request,
+                item_versions: versions,
+                issued_at: now,
+                expires_at: now + self.engine.config.prepared_token_ttl,
+                signature: String::new(),
+            })
+            .await
     }
 
     /// Atomically re-verifies token TTL and every item version captured in `token` inside the
@@ -504,29 +549,12 @@ impl PlayerOps<'_> {
         token: &PreparedCraftToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CraftResult> {
-        let expected_versions = token.item_versions.clone();
+        self.engine.verify_token(token).await?;
         self.craft_with_hook_inner(
             &token.request,
             Some(token),
             idempotency_key,
-            async move |_, _, locked_items| {
-                for (&iid, &expected) in &expected_versions {
-                    let item = locked_items
-                        .get(&iid)
-                        .ok_or_else(|| EconomyError::NotFound {
-                            entity_type: "item".to_string(),
-                            entity_id: iid.to_string(),
-                        })?;
-                    if item.version != expected {
-                        return Err(EconomyError::StaleVersion {
-                            entity_id: iid.to_string(),
-                            expected,
-                            actual: item.version,
-                        });
-                    }
-                }
-                Ok(())
-            },
+            async |_, _, _| Ok(()),
         )
         .await
     }

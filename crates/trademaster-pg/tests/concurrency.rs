@@ -53,7 +53,7 @@ async fn setup_isolated_economy(
 }
 
 async fn cleanup_schema(econ: &PgEconomy, schema: &str) {
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
 }
@@ -447,8 +447,10 @@ async fn confirm_vs_expire_race_and_bait_and_switch_and_forensic_debug_timeline(
     });
 
     let commit_res = commit_task.await.unwrap();
-    let swept = sweep_task.await.unwrap().unwrap();
+    let mut swept = sweep_task.await.unwrap().unwrap();
     assert!(commit_res.is_err(), "expired trade must not commit");
+    // A sweep skips a trade that is locked, here by the commit, and leaves it to the next one.
+    swept += econ.sweeper().sweep_expired_trades(50).await.unwrap();
     assert_eq!(swept, 1, "sweeper must expire overdue trade");
 
     // Sword is unlocked and still owned by Alice; Bob's 500 gold is fully refunded!
@@ -559,7 +561,7 @@ async fn immutability_triggers_prepare_commit_hook_expiring_buckets_and_grandfat
     assert_eq!(xfer.postings.len(), 4); // 2 matched debit+credit bucket pairs (zero laundering)
 
     // 2. DB-enforced append-only immutability trigger rejects UPDATE and DELETE on ledger_entries & economy_event_log!
-    let upd_ledger = sqlx::query(&format!(
+    let upd_ledger = trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.ledger_entries SET delta = 999999"
     ))
     .execute(econ.pool())
@@ -569,9 +571,10 @@ async fn immutability_triggers_prepare_commit_hook_expiring_buckets_and_grandfat
         "immutability trigger must block UPDATE on ledger_entries"
     );
 
-    let del_events = sqlx::query(&format!("DELETE FROM {schema}.economy_event_log"))
-        .execute(econ.pool())
-        .await;
+    let del_events =
+        trademaster_pg::stmt::query(&format!("DELETE FROM {schema}.economy_event_log"))
+            .execute(econ.pool())
+            .await;
     assert!(
         del_events.is_err(),
         "immutability trigger must block DELETE on economy_event_log"
@@ -1255,7 +1258,7 @@ async fn pg_currency_anti_laundering_blocks_self_transfer_and_preserves_buckets_
         .unwrap();
 
     // SQL proof: zero player 'free' buckets exist after escrow partial refund + cancel!
-    let free_cnt: i64 = sqlx::query_scalar(&format!(
+    let free_cnt: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COALESCE(SUM(balance), 0)::BIGINT FROM {schema}.currency_accounts \
          WHERE account_key LIKE 'player:%' AND bucket = 'free'"
     ))
@@ -1773,7 +1776,7 @@ async fn circuit_breakers_quarantine_and_frozen_templates_enforced_across_all_pl
         .set_auctions_paused(&ctx, &realm, true)
         .await
         .unwrap();
-    let cb_row = sqlx::query(&format!(
+    let cb_row = trademaster_pg::stmt::query(&format!(
         "SELECT trading_paused_reason, auctions_paused_reason FROM {schema}.circuit_breakers WHERE realm_id = $1"
     ))
     .bind(realm.as_str())
@@ -2104,7 +2107,7 @@ async fn gdpr_zero_pii_sql_proof_across_all_ledger_and_event_tables() {
         ),
     ];
     for (table, sql) in checks {
-        let count: i64 = sqlx::query_scalar(&sql)
+        let count: i64 = trademaster_pg::stmt::query_scalar(&sql)
             .bind(pii)
             .fetch_one(econ.pool())
             .await

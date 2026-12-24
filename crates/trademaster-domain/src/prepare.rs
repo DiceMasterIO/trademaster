@@ -11,6 +11,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// The error for committing a prepared token a second time under another idempotency key.
+///
+/// A token authorizes one commit. Repeating that commit with its own key replays the result.
+pub fn token_already_used() -> EconomyError {
+    EconomyError::InvalidInput {
+        field: "token".to_string(),
+        reason: "this prepared token has already been committed; prepare a new one".to_string(),
+    }
+}
+
 /// Optimistic token returned by `prepare_transfer_item` (holds zero DB locks across FFI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedTransferToken {
@@ -34,6 +44,9 @@ pub struct PreparedTransferToken {
     pub issued_at: DateTime<Utc>,
     /// Token expiration deadline.
     pub expires_at: DateTime<Utc>,
+    /// Hex HMAC-SHA256 over every other field, set by the issuing engine. Pass it back unchanged.
+    #[serde(default)]
+    pub signature: String,
 }
 
 impl PreparedTransferToken {
@@ -65,6 +78,9 @@ pub struct PreparedTradeCommitToken {
     pub issued_at: DateTime<Utc>,
     /// Token expiration deadline.
     pub expires_at: DateTime<Utc>,
+    /// Hex HMAC-SHA256 over every other field, set by the issuing engine. Pass it back unchanged.
+    #[serde(default)]
+    pub signature: String,
 }
 
 impl PreparedTradeCommitToken {
@@ -92,6 +108,9 @@ pub struct PreparedCraftToken {
     pub issued_at: DateTime<Utc>,
     /// Token expiration deadline.
     pub expires_at: DateTime<Utc>,
+    /// Hex HMAC-SHA256 over every other field, set by the issuing engine. Pass it back unchanged.
+    #[serde(default)]
+    pub signature: String,
 }
 
 impl PreparedCraftToken {
@@ -131,6 +150,9 @@ pub struct PreparedAuctionBuyoutToken {
     pub issued_at: DateTime<Utc>,
     /// Token expiration deadline.
     pub expires_at: DateTime<Utc>,
+    /// Hex HMAC-SHA256 over every other field, set by the issuing engine. Pass it back unchanged.
+    #[serde(default)]
+    pub signature: String,
 }
 
 impl PreparedAuctionBuyoutToken {

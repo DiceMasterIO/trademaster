@@ -4,6 +4,14 @@
   "description": "Headless, server-authoritative game economy, inventory, and trading engine for Node.js and Bun.",
   "main": "index.js",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -23,8 +31,10 @@
   },
   "files": [
     "index.js",
+    "index.mjs",
     "index.d.ts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "napi": {
     "binaryName": "trademaster",
@@ -45,6 +55,6 @@
     "trademaster-win32-x64-msvc": "1.0.0"
   },
   "scripts": {
-    "test": "node --test tests/trademaster.test.mjs tests/npm-packaging.test.mjs"
+    "test": "node --test tests/*.test.mjs"
   }
 }

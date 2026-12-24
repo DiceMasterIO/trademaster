@@ -1,0 +1,29 @@
+[package]
+name = "trademaster-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Live demo of Trademaster: a small world of players, faults, and attacks, and the film made from it."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
+trademaster-domain.workspace = true
+trademaster-loadtest = { path = "../trademaster-loadtest" }
+trademaster-pg.workspace = true
+trademaster-risk.workspace = true
+uuid.workspace = true

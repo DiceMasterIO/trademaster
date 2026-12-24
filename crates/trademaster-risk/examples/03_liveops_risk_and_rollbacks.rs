@@ -38,8 +38,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let seller = AccountId::new("rmt_seller")?;
     let buyer = AccountId::new("rmt_buyer")?;
-    let legit = AccountId::new("honest_crafter")?;
 
+    let legit = AccountId::new("honest_crafter")?;
     for (acct, amt) in [(&seller, 500), (&buyer, 100_000), (&legit, 500)] {
         econ.admin()
             .grant_currency(
@@ -56,15 +56,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
     }
 
-    // Post 3 cheap normal listings at 10g each, plus 1 suspicious 50,000g listing of the exact same item!
+    // Three crafters list one each at 10g, plus 1 suspicious 50,000g listing of the exact same item!
     for i in 0..3 {
+        let crafter = AccountId::new(format!("honest_crafter_{i}"))?;
         let cheap = econ
             .admin()
             .mint_item(
                 &gm,
                 &realm,
                 &tpl,
-                &legit,
+                &crafter,
                 None,
                 &bag,
                 1,
@@ -77,7 +78,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .create_auction(
                 &PostAuctionRequest {
                     realm_id: realm.clone(),
-                    seller_account_id: legit.clone(),
+                    seller_account_id: crafter.clone(),
                     seller_character_id: None,
                     instance_id: cheap.instance_id,
                     valuation_bucket: Some("default".to_string()),
@@ -240,7 +241,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         inv.violations.len()
     );
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await?;
     Ok(())

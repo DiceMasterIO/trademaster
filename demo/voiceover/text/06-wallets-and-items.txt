@@ -1,0 +1,7 @@
+Players hold different kinds of money. Gold they earned, money they paid for, and rewards from an event that will soon run out. <break time="1.2s" />
+
+When Isolde pays for something, the money that expires soonest is spent first. <break time="1.2s" />
+
+Some items belong to whoever wears them. Once she puts on this ring, it cannot be sold. <break time="1.2s" />
+
+Items can carry anything your game needs, like an engraving, or be locked while they are being repaired.

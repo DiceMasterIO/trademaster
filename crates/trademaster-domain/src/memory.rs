@@ -1,8 +1,11 @@
 //! Pure in-memory reference economy engine for deterministic simulation, chaos fuzzing,
 //! and differential verification against PostgreSQL.
 
-use crate::auction::{AuctionListing, DEFAULT_MAX_ACTIVE_LISTINGS_PER_ACCOUNT};
-use crate::clock::Clock;
+use crate::auction::{
+    AuctionListing, DEFAULT_MAX_ACTIVE_LISTINGS_PER_ACCOUNT, DEFAULT_MAX_AUCTION_DURATION_SECS,
+    PayoutScreening,
+};
+use crate::clock::{Clock, saturating_deadline};
 use crate::error::{EconomyError, Result};
 use crate::events::{
     CursorPage, EconomyEvent, EntityRef, EntityType, EventSource, EventType, OUTBOX_SCHEMA_VERSION,
@@ -14,30 +17,43 @@ use crate::ids::{
     TradeId, TxId,
 };
 use crate::invariants::{InvariantReport, LedgerEntryRecord, LedgerSnapshot, verify_invariants};
+use crate::limits::EngineLimits;
+use crate::lineage::{ItemLineage, LineageLink, LineageWindow};
 use crate::liveops::IapGrantRecord;
 use crate::prepare::{
     PreparedTradeCommitToken, PreparedTransferToken, canonical_request_hash, canonicalize_json,
+    token_already_used,
 };
+use crate::promo::{BucketOrigins, PromoBuckets, promo_wallet};
+use crate::token_sign::{TOKEN_KEY_LEN, TokenSigner};
 use crate::trade::{
-    DEFAULT_MAX_OPEN_TRADES_PER_CHARACTER, TradeMutation, TradeSession, TradeStatus,
-    add_escrow_legs, take_refund_legs,
+    DEFAULT_MAX_OPEN_TRADES_PER_CHARACTER, DEFAULT_MAX_TRADE_TTL_SECS, TradeMutation, TradeSession,
+    TradeStatus, add_escrow_legs, take_refund_legs_by_priority, trade_deadline,
 };
+use crate::types::TemplateRulePatch;
 use crate::types::{
     AdminContext, BindingPolicy, CircuitBreakers, CurrencyAccount, CurrencyBucket, CurrencyPosting,
     ItemInstance, ItemLock, LockKind, MetadataPatch, SpendPriority, SubjectIdentity, TemplateRule,
     apply_metadata_patch, checked_add_i64, escrow_trade_account_key, plan_spend_split,
-    player_currency_account_key, system_sink_stripe, validate_balanced_postings,
+    plan_spend_split_outliving, player_currency_account_key, proceeds_expiry, system_sink_stripe,
+    validate_balanced_postings, validate_bind_on_equip, validate_metadata,
     validate_new_or_growing_stack, validate_split_or_consume, validate_transfer_binding,
+    wallet_spendable,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[path = "memory_journal.rs"]
+mod journal;
+
+use journal::TxMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IdempotencyRecord {
     request_hash: String,
     response_json: Value,
@@ -57,6 +73,14 @@ pub struct MemoryConfig {
     pub prepared_token_ttl: Duration,
     /// Default destination container for items received via P2P trade.
     pub default_trade_receive_container: ContainerId,
+    /// Longest lifetime accepted for a P2P trade session.
+    pub max_trade_ttl: Duration,
+    /// Longest lifetime accepted for a new auction listing.
+    pub max_auction_duration: Duration,
+    /// Holds every auction payout for this long after the sale; zero pays out immediately.
+    pub auction_payout_review_window: Duration,
+    /// Order-book-skip rule that holds the payout of suspicious sales.
+    pub payout_screening: PayoutScreening,
     /// When `true`, generate deterministic UUIDv7 values from clock + monotonic sequence.
     pub deterministic_ids: bool,
 }
@@ -70,8 +94,33 @@ impl Default for MemoryConfig {
             prepared_token_ttl: Duration::seconds(30),
             default_trade_receive_container: ContainerId::new("backpack")
                 .unwrap_or_else(|_| unreachable!("static non-empty container")),
+            max_trade_ttl: Duration::seconds(DEFAULT_MAX_TRADE_TTL_SECS),
+            max_auction_duration: Duration::seconds(DEFAULT_MAX_AUCTION_DURATION_SECS),
+            auction_payout_review_window: Duration::zero(),
+            payout_screening: PayoutScreening::default(),
             deterministic_ids: true,
         }
+    }
+}
+
+impl MemoryConfig {
+    /// Holds this configuration to the limits PostgreSQL enforces.
+    /// [`MemoryEngine::new`] does not call it; callers taking outside input should.
+    ///
+    /// # Errors
+    /// `InvalidInput` naming the first setting the engine could not honour.
+    pub fn validate(&self) -> Result<()> {
+        EngineLimits {
+            max_open_trades_per_character: self.max_open_trades_per_character,
+            max_active_listings_per_account: self.max_active_listings_per_account,
+            idempotency_ttl: self.idempotency_ttl,
+            prepared_token_ttl: self.prepared_token_ttl,
+            max_trade_ttl: self.max_trade_ttl,
+            max_auction_duration: self.max_auction_duration,
+            auction_payout_review_window: self.auction_payout_review_window,
+            payout_screening: &self.payout_screening,
+        }
+        .validate()
     }
 }
 
@@ -95,49 +144,246 @@ pub struct CurrencyTransferResult {
     pub postings: Vec<CurrencyPosting>,
 }
 
-/// Complete Sans-I/O reference engine implementing `PlayerOps`, `AdminOps`, `SweeperOps`, and `DebugOps`.
-pub struct MemoryEngine {
-    clock: Arc<dyn Clock>,
-    config: MemoryConfig,
-    seq: u64,
+/// Copy of the engine's complete business state, for comparing it before and after an operation.
+///
+/// Leaves out rejected attempts and subject identities, which a refused operation may add to on
+/// purpose so the refusal can be audited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryCoreState {
     items: BTreeMap<InstanceId, ItemInstance>,
     currency_accounts: BTreeMap<String, CurrencyAccount>,
-    ledger_entries: Vec<LedgerEntryRecord>,
     trades: BTreeMap<TradeId, TradeSession>,
     auctions: BTreeMap<ListingId, AuctionListing>,
     iap_grants: BTreeMap<(RealmId, ProviderTxId), IapGrantRecord>,
     template_rules: BTreeMap<(RealmId, TemplateId), TemplateRule>,
     breakers: BTreeMap<RealmId, CircuitBreakers>,
-    subjects: BTreeMap<(RealmId, AccountId), SubjectId>,
-    subject_identities: BTreeMap<SubjectId, SubjectIdentity>,
+    auction_pauses: BTreeMap<RealmId, DateTime<Utc>>,
+    used_tokens: BTreeMap<PreparedTokenId, DateTime<Utc>>,
+    rolled_back: BTreeMap<(RealmId, TxId), TxId>,
+    bucket_origins: BucketOrigins,
     idempotency: BTreeMap<(RealmId, IdempotencyKey), IdempotencyRecord>,
+    ledger_len: usize,
+    events_len: usize,
+    outbox_len: usize,
+}
+
+impl MemoryCoreState {
+    /// Circuit breakers and quarantined accounts per realm.
+    pub const fn breakers(&self) -> &BTreeMap<RealmId, CircuitBreakers> {
+        &self.breakers
+    }
+}
+
+/// Undo positions of every store at the start of an operation.
+struct Savepoint {
+    items: usize,
+    currency_accounts: usize,
+    trades: usize,
+    auctions: usize,
+    iap_grants: usize,
+    template_rules: usize,
+    breakers: usize,
+    auction_pauses: usize,
+    used_tokens: usize,
+    rolled_back: usize,
+    bucket_origins: usize,
+    subjects: usize,
+    subject_identities: usize,
+    idempotency: usize,
+    ledger_entries: usize,
+    events: usize,
+    outbox: usize,
+}
+
+/// Complete Sans-I/O reference engine implementing `PlayerOps`, `AdminOps`, `SweeperOps`, and `DebugOps`.
+///
+/// Every operation is atomic: one that returns an error leaves all business state as it was.
+pub struct MemoryEngine {
+    clock: Arc<dyn Clock>,
+    config: MemoryConfig,
+    signer: TokenSigner,
+    seq: u64,
+    open_savepoints: usize,
+    items: TxMap<InstanceId, ItemInstance>,
+    currency_accounts: TxMap<String, CurrencyAccount>,
+    ledger_entries: Vec<LedgerEntryRecord>,
+    trades: TxMap<TradeId, TradeSession>,
+    auctions: TxMap<ListingId, AuctionListing>,
+    iap_grants: TxMap<(RealmId, ProviderTxId), IapGrantRecord>,
+    template_rules: TxMap<(RealmId, TemplateId), TemplateRule>,
+    breakers: TxMap<RealmId, CircuitBreakers>,
+    /// Start of the current auction pause per realm.
+    auction_pauses: TxMap<RealmId, DateTime<Utc>>,
+    /// Committed prepared tokens with their expiry.
+    used_tokens: TxMap<PreparedTokenId, DateTime<Utc>>,
+    /// Rollback transaction that reversed each target transaction.
+    rolled_back: TxMap<(RealmId, TxId), TxId>,
+    bucket_origins: TxMap<String, BTreeSet<String>>,
+    subjects: TxMap<(RealmId, AccountId), SubjectId>,
+    subject_identities: TxMap<SubjectId, SubjectIdentity>,
+    idempotency: TxMap<(RealmId, IdempotencyKey), IdempotencyRecord>,
     events: Vec<EconomyEvent>,
     rejected_attempts: Vec<RejectedAttempt>,
     outbox: Vec<OutboxEvent>,
 }
 
+/// Derives a token key from the operating system (or browser) randomness behind UUIDv4.
+fn random_token_key() -> [u8; TOKEN_KEY_LEN] {
+    let mut hasher = Sha256::new();
+    for _ in 0..4 {
+        hasher.update(uuid::Uuid::new_v4().as_bytes());
+    }
+    hasher.finalize().into()
+}
+
 impl MemoryEngine {
-    /// Creates an empty reference engine driven by `clock`.
+    /// Creates an empty reference engine driven by `clock`, signing prepared tokens with a random
+    /// key of its own.
     pub fn new(clock: Arc<dyn Clock>, config: MemoryConfig) -> Self {
+        Self::with_token_key(clock, config, random_token_key())
+    }
+
+    /// Creates an empty engine with a caller-provided token signing key, for hosts without a
+    /// random source and for fully reproducible simulations.
+    pub fn with_token_key(
+        clock: Arc<dyn Clock>,
+        config: MemoryConfig,
+        token_key: [u8; TOKEN_KEY_LEN],
+    ) -> Self {
         Self {
             clock,
             config,
+            signer: TokenSigner::new(token_key),
             seq: 1,
-            items: BTreeMap::new(),
-            currency_accounts: BTreeMap::new(),
+            open_savepoints: 0,
+            items: TxMap::new(),
+            currency_accounts: TxMap::new(),
             ledger_entries: Vec::new(),
-            trades: BTreeMap::new(),
-            auctions: BTreeMap::new(),
-            iap_grants: BTreeMap::new(),
-            template_rules: BTreeMap::new(),
-            breakers: BTreeMap::new(),
-            subjects: BTreeMap::new(),
-            subject_identities: BTreeMap::new(),
-            idempotency: BTreeMap::new(),
+            trades: TxMap::new(),
+            auctions: TxMap::new(),
+            iap_grants: TxMap::new(),
+            template_rules: TxMap::new(),
+            breakers: TxMap::new(),
+            auction_pauses: TxMap::new(),
+            used_tokens: TxMap::new(),
+            rolled_back: TxMap::new(),
+            bucket_origins: TxMap::new(),
+            subjects: TxMap::new(),
+            subject_identities: TxMap::new(),
+            idempotency: TxMap::new(),
             events: Vec::new(),
             rejected_attempts: Vec::new(),
             outbox: Vec::new(),
         }
+    }
+
+    /// Copies the complete business state for comparison.
+    pub fn core_state(&self) -> MemoryCoreState {
+        MemoryCoreState {
+            items: (*self.items).clone(),
+            currency_accounts: (*self.currency_accounts).clone(),
+            trades: (*self.trades).clone(),
+            auctions: (*self.auctions).clone(),
+            iap_grants: (*self.iap_grants).clone(),
+            template_rules: (*self.template_rules).clone(),
+            breakers: (*self.breakers).clone(),
+            auction_pauses: (*self.auction_pauses).clone(),
+            used_tokens: (*self.used_tokens).clone(),
+            rolled_back: (*self.rolled_back).clone(),
+            bucket_origins: (*self.bucket_origins).clone(),
+            idempotency: (*self.idempotency).clone(),
+            ledger_len: self.ledger_entries.len(),
+            events_len: self.events.len(),
+            outbox_len: self.outbox.len(),
+        }
+    }
+
+    /// Returns all refused operations, oldest first.
+    pub fn rejected_attempts(&self) -> &[RejectedAttempt] {
+        &self.rejected_attempts
+    }
+
+    /// Starts an atomic operation. Every savepoint must be passed to [`Self::end`]; nested
+    /// operations commit into the enclosing one.
+    fn begin(&mut self) -> Savepoint {
+        self.open_savepoints += 1;
+        Savepoint {
+            items: self.items.mark(),
+            currency_accounts: self.currency_accounts.mark(),
+            trades: self.trades.mark(),
+            auctions: self.auctions.mark(),
+            iap_grants: self.iap_grants.mark(),
+            template_rules: self.template_rules.mark(),
+            breakers: self.breakers.mark(),
+            auction_pauses: self.auction_pauses.mark(),
+            used_tokens: self.used_tokens.mark(),
+            rolled_back: self.rolled_back.mark(),
+            bucket_origins: self.bucket_origins.mark(),
+            subjects: self.subjects.mark(),
+            subject_identities: self.subject_identities.mark(),
+            idempotency: self.idempotency.mark(),
+            ledger_entries: self.ledger_entries.len(),
+            events: self.events.len(),
+            outbox: self.outbox.len(),
+        }
+    }
+
+    /// Finishes an atomic operation, undoing all of its changes if it failed.
+    fn end<T>(&mut self, sp: Savepoint, res: Result<T>) -> Result<T> {
+        if res.is_err() {
+            self.items.undo_to(sp.items);
+            self.currency_accounts.undo_to(sp.currency_accounts);
+            self.trades.undo_to(sp.trades);
+            self.auctions.undo_to(sp.auctions);
+            self.iap_grants.undo_to(sp.iap_grants);
+            self.template_rules.undo_to(sp.template_rules);
+            self.breakers.undo_to(sp.breakers);
+            self.auction_pauses.undo_to(sp.auction_pauses);
+            self.used_tokens.undo_to(sp.used_tokens);
+            self.rolled_back.undo_to(sp.rolled_back);
+            self.bucket_origins.undo_to(sp.bucket_origins);
+            self.subjects.undo_to(sp.subjects);
+            self.subject_identities.undo_to(sp.subject_identities);
+            self.idempotency.undo_to(sp.idempotency);
+            self.ledger_entries.truncate(sp.ledger_entries);
+            self.events.truncate(sp.events);
+            self.outbox.truncate(sp.outbox);
+        }
+        self.open_savepoints = self.open_savepoints.saturating_sub(1);
+        if self.open_savepoints == 0 {
+            self.items.stop_recording();
+            self.currency_accounts.stop_recording();
+            self.trades.stop_recording();
+            self.auctions.stop_recording();
+            self.iap_grants.stop_recording();
+            self.template_rules.stop_recording();
+            self.breakers.stop_recording();
+            self.auction_pauses.stop_recording();
+            self.used_tokens.stop_recording();
+            self.rolled_back.stop_recording();
+            self.bucket_origins.stop_recording();
+            self.subjects.stop_recording();
+            self.subject_identities.stop_recording();
+            self.idempotency.stop_recording();
+        }
+        res
+    }
+
+    /// Finishes an atomic operation, caching its response under `key` as part of the operation.
+    fn seal<T: Serialize>(
+        &mut self,
+        sp: Savepoint,
+        res: Result<T>,
+        realm_id: &RealmId,
+        key: &IdempotencyKey,
+        request_hash: String,
+        now: DateTime<Utc>,
+    ) -> Result<T> {
+        let res = res.and_then(|val| {
+            self.store_idempotency(realm_id, key, request_hash, &val, now)?;
+            Ok(val)
+        });
+        self.end(sp, res)
     }
 
     /// Returns the player-facing API handle.
@@ -227,7 +473,9 @@ impl MemoryEngine {
         Ok(hex::encode(hasher.finalize()))
     }
 
-    /// Computes total spendable balance for an account/currency at authoritative `now`.
+    /// Computes the spendable balance of one wallet at authoritative `now`, net of any debt.
+    ///
+    /// Negative while the wallet owes more than it holds. Spending succeeds exactly up to this.
     pub fn spendable_balance(
         &self,
         realm_id: &RealmId,
@@ -240,17 +488,15 @@ impl MemoryEngine {
             return 0;
         };
         let owner_str = sid.to_string();
-        self.currency_accounts
-            .values()
-            .filter(|a| {
+        wallet_spendable(
+            self.currency_accounts.values().filter(|a| {
                 &a.realm_id == realm_id
                     && a.account_id.as_str() == owner_str
                     && a.character_id.as_ref() == character_id
                     && &a.currency_id == currency_id
-                    && a.is_spendable_at(now)
-            })
-            .map(|a| a.balance)
-            .sum()
+            }),
+            now,
+        )
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -342,6 +588,7 @@ impl MemoryEngine {
                 realm_id: realm_id.clone(),
                 external_account_id: Some(account_id.clone()),
                 anonymized_at: None,
+                erasure_pending: false,
             },
         );
         sid
@@ -389,7 +636,7 @@ impl MemoryEngine {
             IdempotencyRecord {
                 request_hash,
                 response_json,
-                expires_at: now + self.config.idempotency_ttl,
+                expires_at: saturating_deadline(now, self.config.idempotency_ttl),
             },
         );
         Ok(())
@@ -601,8 +848,7 @@ impl MemoryEngine {
         allow_negative: bool,
     ) {
         self.currency_accounts
-            .entry(account_key.clone())
-            .or_insert_with(|| CurrencyAccount {
+            .get_or_insert_with(account_key.clone(), || CurrencyAccount {
                 account_key,
                 realm_id: realm_id.clone(),
                 account_id: owner_id.clone(),
@@ -614,6 +860,33 @@ impl MemoryEngine {
                 allow_negative,
                 version: 1,
             });
+    }
+
+    /// Every promotional bucket of the wallets that `account_keys` belong to.
+    fn promo_buckets<'a>(&self, account_keys: impl IntoIterator<Item = &'a str>) -> PromoBuckets {
+        let wallets: BTreeSet<&str> = account_keys.into_iter().filter_map(promo_wallet).collect();
+        if wallets.is_empty() {
+            return PromoBuckets::default();
+        }
+        let buckets = (self.currency_accounts.iter())
+            .filter(|(key, _)| promo_wallet(key).is_some_and(|w| wallets.contains(w)))
+            .map(|(key, account)| (key.as_str(), account.balance));
+        PromoBuckets::new(buckets, (*self.bucket_origins).clone())
+    }
+
+    /// Remembers what [`PromoBuckets::take_replaced`] returned.
+    fn remember_origins(&mut self, pairs: Vec<(String, String)>) {
+        for (key, origin) in pairs {
+            self.bucket_origins
+                .get_or_insert_with(key, BTreeSet::new)
+                .insert(origin);
+        }
+    }
+
+    /// Redirects the credits among `postings` as [`PromoBuckets::refund`] does.
+    fn redirect_refunds(&self, postings: Vec<CurrencyPosting>) -> Vec<CurrencyPosting> {
+        self.promo_buckets(postings.iter().map(|p| p.account_key.as_str()))
+            .refund_all(postings)
     }
 
     fn apply_postings(
@@ -647,7 +920,7 @@ impl MemoryEngine {
             }
         }
         for (&key, &delta) in &net_per_account {
-            if let Some(acc) = self.currency_accounts.get_mut(key) {
+            if let Some(acc) = self.currency_accounts.get_mut(&key.to_string()) {
                 acc.balance = checked_add_i64(acc.balance, delta, "apply_posting")?;
                 acc.version += 1;
             }
@@ -670,22 +943,52 @@ impl MemoryEngine {
         character_id: Option<&CharacterId>,
         now: DateTime<Utc>,
     ) -> i64 {
-        let mut count = 0i64;
-        for trade in self.trades.values() {
-            if &trade.realm_id == realm_id
-                && trade.status == TradeStatus::Open
-                && trade.expires_at > now
-            {
-                let matches_init = &trade.initiator.account_id == account_id
-                    && trade.initiator.character_id.as_ref() == character_id;
-                let matches_other = &trade.counterparty.account_id == account_id
-                    && trade.counterparty.character_id.as_ref() == character_id;
-                if matches_init || matches_other {
-                    count += 1;
-                }
-            }
+        let count = self
+            .trades
+            .values()
+            .filter(|t| {
+                &t.realm_id == realm_id && t.counts_toward_cap(account_id, character_id, now)
+            })
+            .count();
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
+    /// Fails if `(account_id, character_id)` cannot take part in one more open trade.
+    fn ensure_open_trade_slot(
+        &self,
+        realm_id: &RealmId,
+        account_id: &AccountId,
+        character_id: Option<&CharacterId>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let limit = self.config.max_open_trades_per_character;
+        let open = self.count_open_trades_for(realm_id, account_id, character_id, now);
+        if open >= limit {
+            return Err(EconomyError::CapExceeded {
+                cap: "max_open_trades".to_string(),
+                limit,
+                current: open.saturating_add(1),
+            });
         }
-        count
+        Ok(())
+    }
+
+    /// Checks the open-trade cap if `actor`'s next action is the one that engages them in `trade`.
+    fn ensure_may_engage(
+        &self,
+        trade: &TradeSession,
+        actor: &AccountId,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        match trade.side_to_engage(actor)? {
+            Some(side) => self.ensure_open_trade_slot(
+                &trade.realm_id,
+                &side.account_id,
+                side.character_id.as_ref(),
+                now,
+            ),
+            None => Ok(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -732,6 +1035,7 @@ impl MemoryEngine {
                         delta: leg.amount,
                     });
                 }
+                let postings = self.redirect_refunds(postings);
                 self.apply_postings(&trade.realm_id, cur, &postings)?;
             }
         }
@@ -767,6 +1071,37 @@ impl MemoryEngine {
     }
 }
 
+fn transfer_item_hash(
+    realm_id: &RealmId,
+    actor: &AccountId,
+    instance_id: InstanceId,
+    to_account: &AccountId,
+    to_character: Option<&CharacterId>,
+    to_container: &ContainerId,
+    expected_version: Option<i64>,
+) -> Result<String> {
+    canonical_request_hash(
+        "transfer_item",
+        &json!({
+            "realm_id": realm_id, "actor": actor, "instance_id": instance_id,
+            "to_account": to_account, "to_character": to_character, "to_container": to_container,
+            "expected_version": expected_version
+        }),
+    )
+}
+
+fn commit_trade_hash(
+    realm_id: &RealmId,
+    actor: &AccountId,
+    trade_id: TradeId,
+    expected_revision: i64,
+) -> Result<String> {
+    canonical_request_hash(
+        "commit_trade",
+        &json!({ "realm_id": realm_id, "actor": actor, "trade_id": trade_id, "expected_revision": expected_revision }),
+    )
+}
+
 /// Player-facing operations enforcing ownership, locks, binding, caps, and circuit breakers.
 pub struct MemoryPlayerOps<'a> {
     engine: &'a mut MemoryEngine,
@@ -788,13 +1123,14 @@ impl MemoryPlayerOps<'_> {
     ) -> Result<ItemInstance> {
         let now = self.engine.clock.now();
         let corr = self.engine.new_correlation_id(now);
-        let req_hash = canonical_request_hash(
-            "transfer_item",
-            &json!({
-                "realm_id": realm_id, "actor": actor_account, "instance_id": instance_id,
-                "to_account": to_account, "to_character": to_character, "to_container": to_container,
-                "expected_version": expected_version
-            }),
+        let req_hash = transfer_item_hash(
+            realm_id,
+            actor_account,
+            instance_id,
+            to_account,
+            to_character.as_ref(),
+            &to_container,
+            expected_version,
         )?;
         if let Some(cached) =
             self.engine
@@ -803,8 +1139,10 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<ItemInstance> {
             let breakers = self.engine.realm_breakers(realm_id);
+            breakers.ensure_transfer_open(actor_account, to_account)?;
             breakers.ensure_account_not_quarantined(actor_account)?;
             let item = self
                 .engine
@@ -879,27 +1217,40 @@ impl MemoryPlayerOps<'_> {
             Ok(updated)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(instance_id.to_string()),
-                    "transfer_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "transfer_item",
+                err,
+                now,
+            );
         }
+        res
+    }
+
+    /// Runs `commit` as the one commit prepared token `token_id` authorizes. If it fails the
+    /// token stays usable.
+    fn once_per_token<T>(
+        &mut self,
+        token_id: PreparedTokenId,
+        expires_at: DateTime<Utc>,
+        commit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.engine.used_tokens.contains_key(&token_id) {
+            return Err(token_already_used());
+        }
+        let sp = self.engine.begin();
+        self.engine.used_tokens.insert(token_id, expires_at);
+        let res = commit(self);
+        self.engine.end(sp, res)
     }
 
     /// Prepares an optimistic transfer token without holding locks across FFI boundaries.
@@ -915,6 +1266,7 @@ impl MemoryPlayerOps<'_> {
     ) -> Result<PreparedTransferToken> {
         let now = self.engine.clock.now();
         let breakers = self.engine.realm_breakers(realm_id);
+        breakers.ensure_transfer_open(actor_account, to_account)?;
         breakers.ensure_account_not_quarantined(actor_account)?;
         let item = self
             .engine
@@ -942,7 +1294,7 @@ impl MemoryPlayerOps<'_> {
 
         let version = item.version;
         let token_id = self.engine.new_prepared_token_id(now);
-        Ok(PreparedTransferToken {
+        let mut token = PreparedTransferToken {
             token_id,
             realm_id: realm_id.clone(),
             instance_id,
@@ -952,28 +1304,51 @@ impl MemoryPlayerOps<'_> {
             to_character,
             to_container,
             issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+            expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+            signature: String::new(),
+        };
+        self.engine.signer.sign(&mut token)?;
+        Ok(token)
     }
 
     /// Commits a previously prepared transfer token, re-verifying all TOCTOU preconditions.
+    ///
+    /// Retrying with the idempotency key of a completed commit returns its result even after the
+    /// token has expired.
     pub fn commit_prepared_transfer(
         &mut self,
         token: &PreparedTransferToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<ItemInstance> {
-        let now = self.engine.clock.now();
-        token.ensure_valid_at(now)?;
-        self.transfer_item(
+        self.engine.signer.verify(token)?;
+        let req_hash = transfer_item_hash(
             &token.realm_id,
             &token.expected_from_account,
             token.instance_id,
             &token.to_account,
-            token.to_character.clone(),
-            token.to_container.clone(),
+            token.to_character.as_ref(),
+            &token.to_container,
             Some(token.expected_version),
-            idempotency_key,
-        )
+        )?;
+        if let Some(cached) =
+            self.engine
+                .check_idempotency(&token.realm_id, idempotency_key, &req_hash)?
+        {
+            return Ok(cached);
+        }
+        token.ensure_valid_at(self.engine.clock.now())?;
+        self.once_per_token(token.token_id, token.expires_at, |this| {
+            this.transfer_item(
+                &token.realm_id,
+                &token.expected_from_account,
+                token.instance_id,
+                &token.to_account,
+                token.to_character.clone(),
+                token.to_container.clone(),
+                Some(token.expected_version),
+                idempotency_key,
+            )
+        })
     }
 
     /// Splits a quantity off an unlocked stack (grandfathered oversized/retired stacks remain splittable).
@@ -998,6 +1373,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<SplitResult> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_account_not_quarantined(actor_account)?;
@@ -1082,27 +1458,23 @@ impl MemoryPlayerOps<'_> {
             })
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(instance_id.to_string()),
-                    "split_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "split_item",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Merges `source_id` completely into `target_id` when compatible and within stack caps.
@@ -1127,6 +1499,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<ItemInstance> {
             if source_id == target_id {
                 return Err(EconomyError::InvalidInput {
@@ -1226,27 +1599,23 @@ impl MemoryPlayerOps<'_> {
             Ok(merged)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(target_id.to_string()),
-                    "merge_items",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(target_id.to_string()),
+                "merge_items",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Updates JSONB metadata with optimistic version check and automatic stack splitting.
@@ -1261,6 +1630,8 @@ impl MemoryPlayerOps<'_> {
         patch: MetadataPatch,
         idempotency_key: &IdempotencyKey,
     ) -> Result<ItemInstance> {
+        let (MetadataPatch::Replace(value) | MetadataPatch::MergePatch(value)) = &patch;
+        validate_metadata("metadata", value)?;
         let now = self.engine.clock.now();
         let corr = self.engine.new_correlation_id(now);
         let req_hash = canonical_request_hash(
@@ -1277,6 +1648,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<ItemInstance> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_account_not_quarantined(actor_account)?;
@@ -1392,27 +1764,23 @@ impl MemoryPlayerOps<'_> {
             }
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(instance_id.to_string()),
-                    "update_metadata",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "update_metadata",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Places a reason-tagged, reference-bound, optionally expiring custom lock on an item.
@@ -1440,16 +1808,11 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<ItemInstance> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_account_not_quarantined(actor_account)?;
-            if kind == LockKind::Trade || kind == LockKind::Auction {
-                return Err(EconomyError::InvalidInput {
-                    field: "lock_kind".to_string(),
-                    reason: "use add_trade_item or create_auction to place trade/auction locks"
-                        .to_string(),
-                });
-            }
+            let kind = kind.for_custom_lock()?;
             if let Some(exp) = expires_at
                 && exp <= now
             {
@@ -1512,27 +1875,131 @@ impl MemoryPlayerOps<'_> {
             Ok(updated)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(instance_id.to_string()),
-                    "lock_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "lock_item",
+                err,
+                now,
+            );
         }
+        res
+    }
+
+    /// Binds a bind-on-equip item to the character equipping it. Call it when the item is equipped.
+    ///
+    /// Equipping an item already bound to `character_id` again changes nothing. An item held in an
+    /// account-wide container is assigned to the character.
+    pub fn bind_item(
+        &mut self,
+        realm_id: &RealmId,
+        actor_account: &AccountId,
+        instance_id: InstanceId,
+        character_id: &CharacterId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<ItemInstance> {
+        let now = self.engine.clock.now();
+        let corr = self.engine.new_correlation_id(now);
+        let req_hash = canonical_request_hash(
+            "bind_item",
+            &json!({ "realm_id": realm_id, "actor": actor_account, "instance_id": instance_id, "character_id": character_id }),
+        )?;
+        if let Some(cached) =
+            self.engine
+                .check_idempotency::<ItemInstance>(realm_id, idempotency_key, &req_hash)?
+        {
+            return Ok(cached);
+        }
+
+        let sp = self.engine.begin();
+        let res = (|| -> Result<ItemInstance> {
+            let breakers = self.engine.realm_breakers(realm_id);
+            breakers.ensure_account_not_quarantined(actor_account)?;
+            let item = self
+                .engine
+                .items
+                .get(&instance_id)
+                .filter(|i| &i.realm_id == realm_id)
+                .cloned()
+                .ok_or_else(|| EconomyError::NotFound {
+                    entity_type: "item".to_string(),
+                    entity_id: instance_id.to_string(),
+                })?;
+            if &item.account_id != actor_account {
+                return Err(EconomyError::UnauthorizedOwner {
+                    entity_id: instance_id.to_string(),
+                    expected_account: item.account_id.to_string(),
+                    actual_account: actor_account.to_string(),
+                });
+            }
+            breakers.ensure_template_not_frozen(&item.template_id)?;
+            item.ensure_unlocked(now)?;
+            let rule = self
+                .engine
+                .template_rules
+                .get(&(realm_id.clone(), item.template_id.clone()));
+            if !validate_bind_on_equip(&item, character_id, rule)? {
+                return Ok(item);
+            }
+
+            let subj = self.engine.ensure_subject(realm_id, actor_account, now);
+            let tx_id = self.engine.new_tx_id(now);
+            self.engine
+                .emit_lazy_unlock_if_expired(&item, subj, tx_id, corr, now);
+            let before = item_event_snapshot(&item, subj);
+            let mut updated = item;
+            updated.binding_policy = BindingPolicy::CharacterBound;
+            updated.character_id = Some(character_id.clone());
+            updated.lock = None;
+            updated.version += 1;
+            self.engine.items.insert(instance_id, updated.clone());
+            self.engine.record_event(
+                realm_id,
+                tx_id,
+                corr,
+                None,
+                Some(idempotency_key),
+                Some(subj.to_string()),
+                Some(character_id.clone()),
+                EventSource::PlayerRpc,
+                EventType::ItemBound,
+                None,
+                Some(before),
+                Some(item_event_snapshot(&updated, subj)),
+                vec![
+                    EntityRef::new(EntityType::Item, instance_id.to_string()),
+                    EntityRef::new(EntityType::Account, subj.to_string()),
+                ],
+                now,
+            );
+            Ok(updated)
+        })();
+
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "bind_item",
+                err,
+                now,
+            );
+        }
+        res
     }
 
     /// Releases a non-trade lock when `lock_ref` matches the stored lock owner.
@@ -1557,6 +2024,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<ItemInstance> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_account_not_quarantined(actor_account)?;
@@ -1619,27 +2087,23 @@ impl MemoryPlayerOps<'_> {
             Ok(updated)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Item),
-                    Some(instance_id.to_string()),
-                    "unlock_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Item),
+                Some(instance_id.to_string()),
+                "unlock_item",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Atomically transfers currency using spend-priority splitting, preserving exact source
@@ -1675,6 +2139,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<CurrencyTransferResult> {
             if from_account == to_account && from_character == to_character {
                 return Err(EconomyError::InvalidInput {
@@ -1684,6 +2149,7 @@ impl MemoryPlayerOps<'_> {
                 });
             }
             let breakers = self.engine.realm_breakers(realm_id);
+            breakers.ensure_transfer_open(from_account, to_account)?;
             breakers.ensure_account_not_quarantined(from_account)?;
 
             let from_subj = self.engine.ensure_subject(realm_id, from_account, now);
@@ -1772,27 +2238,23 @@ impl MemoryPlayerOps<'_> {
             Ok(CurrencyTransferResult { tx_id, postings })
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(from_account),
-                    Some(EntityType::Account),
-                    Some(from_account.to_string()),
-                    "transfer_currency",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(from_account),
+                Some(EntityType::Account),
+                Some(from_account.to_string()),
+                "transfer_currency",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Opens a revision-locked P2P trade session enforcing open-trade caps and circuit breakers.
@@ -1853,39 +2315,20 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
             breakers.ensure_account_not_quarantined(initiator_account)?;
             breakers.ensure_account_not_quarantined(counterparty_account)?;
 
-            let cap = self.engine.config.max_open_trades_per_character;
-            let init_open = self.engine.count_open_trades_for(
+            let expires_at = trade_deadline(now, ttl, self.engine.config.max_trade_ttl)?;
+            self.engine.ensure_open_trade_slot(
                 realm_id,
                 initiator_account,
                 initiator_character.as_ref(),
                 now,
-            );
-            if init_open >= cap {
-                return Err(EconomyError::CapExceeded {
-                    cap: "max_open_trades".to_string(),
-                    limit: cap,
-                    current: init_open + 1,
-                });
-            }
-            let other_open = self.engine.count_open_trades_for(
-                realm_id,
-                counterparty_account,
-                counterparty_character.as_ref(),
-                now,
-            );
-            if other_open >= cap {
-                return Err(EconomyError::CapExceeded {
-                    cap: "max_open_trades".to_string(),
-                    limit: cap,
-                    current: other_open + 1,
-                });
-            }
+            )?;
 
             let trade_id = self.engine.new_trade_id(now);
             let session = TradeSession::open(
@@ -1898,7 +2341,7 @@ impl MemoryPlayerOps<'_> {
                 counterparty_character,
                 counterparty_receive_container,
                 now,
-                now + ttl,
+                expires_at,
             )?;
             let init_subj = self.engine.ensure_subject(realm_id, initiator_account, now);
             let other_subj = self
@@ -1929,27 +2372,23 @@ impl MemoryPlayerOps<'_> {
             Ok(session)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(initiator_account),
-                    Some(EntityType::Account),
-                    Some(initiator_account.to_string()),
-                    "open_trade",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(initiator_account),
+                Some(EntityType::Account),
+                Some(initiator_account.to_string()),
+                "open_trade",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Adds an item to a trade session, locking it, bumping revision, and emitting revision/unconfirm events.
@@ -1974,6 +2413,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
@@ -2026,6 +2466,7 @@ impl MemoryPlayerOps<'_> {
                 rule,
             )?;
 
+            self.engine.ensure_may_engage(&trade, actor_account, now)?;
             let mutation = trade.add_item(actor_account, instance_id, now)?;
             let mut locked_item = item;
             locked_item.lock = Some(ItemLock {
@@ -2074,27 +2515,23 @@ impl MemoryPlayerOps<'_> {
             Ok(trade)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "add_trade_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "add_trade_item",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Removes an offered item from a trade, enforcing breakers, unlocking it, and bumping revision.
@@ -2119,6 +2556,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
@@ -2176,27 +2614,23 @@ impl MemoryPlayerOps<'_> {
             Ok(trade)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "remove_trade_item",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "remove_trade_item",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Sets escrowed currency offered by `actor_account` on `trade_id`, tracking exact bucket legs.
@@ -2224,6 +2658,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
@@ -2245,6 +2680,9 @@ impl MemoryPlayerOps<'_> {
             } else {
                 trade.counterparty.character_id.clone()
             };
+            if amount > 0 {
+                self.engine.ensure_may_engage(&trade, actor_account, now)?;
+            }
             let (prev_amt, mutation) =
                 trade.set_currency(actor_account, currency_id.clone(), amount, now)?;
 
@@ -2277,13 +2715,14 @@ impl MemoryPlayerOps<'_> {
                     })
                     .cloned()
                     .collect();
-                let splits = plan_spend_split(
+                let splits = plan_spend_split_outliving(
                     &sender_accounts,
                     actor_account,
                     currency_id,
                     delta,
                     priority,
                     now,
+                    Some(trade.expires_at),
                 )?;
                 let mut postings = Vec::with_capacity(splits.len() + 1);
                 for leg in &splits {
@@ -2316,7 +2755,7 @@ impl MemoryPlayerOps<'_> {
                     &mut trade.counterparty
                 };
                 let legs_entry = side.escrow_legs.entry(currency_id.clone()).or_default();
-                let refund_legs = take_refund_legs(legs_entry, refund)?;
+                let refund_legs = take_refund_legs_by_priority(legs_entry, refund, priority)?;
                 if legs_entry.is_empty() {
                     side.escrow_legs.remove(currency_id);
                 }
@@ -2332,6 +2771,7 @@ impl MemoryPlayerOps<'_> {
                         delta: leg.amount,
                     });
                 }
+                let postings = self.engine.redirect_refunds(postings);
                 self.engine
                     .apply_postings(realm_id, currency_id, &postings)?;
             }
@@ -2371,27 +2811,23 @@ impl MemoryPlayerOps<'_> {
             Ok(trade)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "set_trade_currency",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "set_trade_currency",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Confirms `actor_account`'s side for `expected_revision`.
@@ -2416,6 +2852,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
@@ -2431,6 +2868,7 @@ impl MemoryPlayerOps<'_> {
                     entity_type: "trade".to_string(),
                     entity_id: trade_id.to_string(),
                 })?;
+            self.engine.ensure_may_engage(&trade, actor_account, now)?;
             trade.confirm(actor_account, expected_revision, now)?;
             self.engine.trades.insert(trade_id, trade.clone());
 
@@ -2461,27 +2899,23 @@ impl MemoryPlayerOps<'_> {
             Ok(trade)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "confirm_trade",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "confirm_trade",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Prepares a TOCTOU-safe optimistic trade commit token (holds zero locks across FFI).
@@ -2505,6 +2939,8 @@ impl MemoryPlayerOps<'_> {
                 entity_id: trade_id.to_string(),
             })?;
         trade.validate_commit(expected_revision, now)?;
+        breakers.ensure_account_not_quarantined(&trade.initiator.account_id)?;
+        breakers.ensure_account_not_quarantined(&trade.counterparty.account_id)?;
 
         let mut item_versions = BTreeMap::new();
         for &iid in trade
@@ -2525,15 +2961,18 @@ impl MemoryPlayerOps<'_> {
         }
 
         let token_id = self.engine.new_prepared_token_id(now);
-        Ok(PreparedTradeCommitToken {
+        let mut token = PreparedTradeCommitToken {
             token_id,
             realm_id: realm_id.clone(),
             trade_id,
             expected_revision,
             item_versions,
             issued_at: now,
-            expires_at: now + self.engine.config.prepared_token_ttl,
-        })
+            expires_at: saturating_deadline(now, self.engine.config.prepared_token_ttl),
+            signature: String::new(),
+        };
+        self.engine.signer.sign(&mut token)?;
+        Ok(token)
     }
 
     /// Atomically commits a confirmed trade at `expected_revision`.
@@ -2562,16 +3001,30 @@ impl MemoryPlayerOps<'_> {
         token: &PreparedTradeCommitToken,
         idempotency_key: &IdempotencyKey,
     ) -> Result<TradeSession> {
-        let now = self.engine.clock.now();
-        token.ensure_valid_at(now)?;
-        self.commit_trade_inner(
+        self.engine.signer.verify(token)?;
+        let req_hash = commit_trade_hash(
             &token.realm_id,
             actor_account,
             token.trade_id,
             token.expected_revision,
-            Some(&token.item_versions),
-            idempotency_key,
-        )
+        )?;
+        if let Some(cached) =
+            self.engine
+                .check_idempotency(&token.realm_id, idempotency_key, &req_hash)?
+        {
+            return Ok(cached);
+        }
+        token.ensure_valid_at(self.engine.clock.now())?;
+        self.once_per_token(token.token_id, token.expires_at, |this| {
+            this.commit_trade_inner(
+                &token.realm_id,
+                actor_account,
+                token.trade_id,
+                token.expected_revision,
+                Some(&token.item_versions),
+                idempotency_key,
+            )
+        })
     }
 
     fn commit_trade_inner(
@@ -2585,10 +3038,7 @@ impl MemoryPlayerOps<'_> {
     ) -> Result<TradeSession> {
         let now = self.engine.clock.now();
         let corr = self.engine.new_correlation_id(now);
-        let req_hash = canonical_request_hash(
-            "commit_trade",
-            &json!({ "realm_id": realm_id, "actor": actor_account, "trade_id": trade_id, "expected_revision": expected_revision }),
-        )?;
+        let req_hash = commit_trade_hash(realm_id, actor_account, trade_id, expected_revision)?;
         if let Some(cached) =
             self.engine
                 .check_idempotency::<TradeSession>(realm_id, idempotency_key, &req_hash)?
@@ -2596,6 +3046,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let breakers = self.engine.realm_breakers(realm_id);
             breakers.ensure_trading_open()?;
@@ -2691,6 +3142,8 @@ impl MemoryPlayerOps<'_> {
                             "after_owner_subject_id": to_subj,
                             "before_character_id": &item.character_id,
                             "before_container_id": &item.container_id,
+                            "before_binding_policy": item.binding_policy,
+                            "before_version": item.version,
                         }));
                         item.account_id = recipient.account_id.clone();
                         item.character_id = recipient.character_id.clone();
@@ -2703,6 +3156,7 @@ impl MemoryPlayerOps<'_> {
             }
 
             // Settle escrowed currencies preserving original (bucket, expires_at) per leg!
+            let times = trade.settlement_times(now);
             let mut currency_transfers = Vec::new();
             for (sender, recipient, sender_subj, recipient_subj) in [
                 (&trade.initiator, &trade.counterparty, init_subj, other_subj),
@@ -2722,13 +3176,15 @@ impl MemoryPlayerOps<'_> {
                         delta: -total,
                     });
                     for leg in legs {
+                        let bucket = leg.bucket;
+                        let expires_at = proceeds_expiry(leg.expires_at, &times);
                         let to_key = player_currency_account_key(
                             realm_id,
                             &recip_owner_str,
                             recipient.character_id.as_ref(),
                             cur,
-                            leg.bucket,
-                            leg.expires_at,
+                            bucket,
+                            expires_at,
                         );
                         self.engine.ensure_currency_account(
                             to_key.clone(),
@@ -2736,8 +3192,8 @@ impl MemoryPlayerOps<'_> {
                             &recip_owner_id,
                             recipient.character_id.clone(),
                             cur,
-                            leg.bucket,
-                            leg.expires_at,
+                            bucket,
+                            expires_at,
                             false,
                         );
                         currency_transfers.push(json!({
@@ -2788,27 +3244,23 @@ impl MemoryPlayerOps<'_> {
             Ok(trade)
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "commit_trade",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "commit_trade",
+                err,
+                now,
+            );
         }
+        res
     }
 
     /// Cancels an open trade, releasing locked items and refunding escrowed currencies to originating buckets.
@@ -2832,6 +3284,7 @@ impl MemoryPlayerOps<'_> {
             return Ok(cached);
         }
 
+        let sp = self.engine.begin();
         let res = (|| -> Result<TradeSession> {
             let trade = self
                 .engine
@@ -2874,27 +3327,23 @@ impl MemoryPlayerOps<'_> {
                 })
         })();
 
-        match res {
-            Ok(val) => {
-                self.engine
-                    .store_idempotency(realm_id, idempotency_key, req_hash, &val, now)?;
-                Ok(val)
-            }
-            Err(err) => {
-                self.engine.record_rejection(
-                    realm_id,
-                    corr,
-                    Some(idempotency_key),
-                    Some(actor_account),
-                    Some(EntityType::Trade),
-                    Some(trade_id.to_string()),
-                    "cancel_trade",
-                    &err,
-                    now,
-                );
-                Err(err)
-            }
+        let res = self
+            .engine
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now);
+        if let Err(err) = &res {
+            self.engine.record_rejection(
+                realm_id,
+                corr,
+                Some(idempotency_key),
+                Some(actor_account),
+                Some(EntityType::Trade),
+                Some(trade_id.to_string()),
+                "cancel_trade",
+                err,
+                now,
+            );
         }
+        res
     }
 }
 
@@ -2919,6 +3368,7 @@ impl MemoryAdminOps<'_> {
         metadata: Value,
         idempotency_key: &IdempotencyKey,
     ) -> Result<ItemInstance> {
+        validate_metadata("metadata", &metadata)?;
         let now = self.engine.clock.now();
         let corr = self.engine.new_correlation_id(now);
         let req_hash = canonical_request_hash(
@@ -3079,8 +3529,6 @@ impl MemoryAdminOps<'_> {
         amount: i64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<CurrencyTransferResult> {
-        let now = self.engine.clock.now();
-        let corr = self.engine.new_correlation_id(now);
         let req_hash = canonical_request_hash(
             "admin_grant_currency",
             &json!({
@@ -3088,13 +3536,36 @@ impl MemoryAdminOps<'_> {
                 "currency_id": currency_id, "bucket": bucket, "expires_at": expires_at, "amount": amount
             }),
         )?;
-        if let Some(cached) = self.engine.check_idempotency::<CurrencyTransferResult>(
+        self.grant_currency_inner(
+            ctx,
             realm_id,
+            None,
+            account_id,
+            character_id,
+            currency_id,
+            bucket,
+            expires_at,
+            amount,
             idempotency_key,
-            &req_hash,
-        )? {
-            return Ok(cached);
-        }
+            req_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grant_currency_inner(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        provider_tx_id: Option<&ProviderTxId>,
+        account_id: &AccountId,
+        character_id: Option<CharacterId>,
+        currency_id: &CurrencyId,
+        bucket: CurrencyBucket,
+        expires_at: Option<DateTime<Utc>>,
+        amount: i64,
+        idempotency_key: &IdempotencyKey,
+        req_hash: String,
+    ) -> Result<CurrencyTransferResult> {
         if amount <= 0 {
             return Err(EconomyError::InvalidInput {
                 field: "amount".to_string(),
@@ -3107,78 +3578,127 @@ impl MemoryAdminOps<'_> {
                 reason: "promo_expiring bucket requires expires_at".to_string(),
             });
         }
-
-        let subj = self.engine.ensure_subject(realm_id, account_id, now);
-        let subj_str = subj.to_string();
-        let subj_acct = AccountId::new(subj_str.clone())?;
-
-        let routing_seed = self.engine.next_seq();
-        let sink_key = system_sink_stripe(realm_id, "mint", currency_id, routing_seed);
-        let system_owner = AccountId::new("system")?;
-        self.engine.ensure_currency_account(
-            sink_key.clone(),
+        let now = self.engine.clock.now();
+        let corr = self.engine.new_correlation_id(now);
+        if let Some(cached) = self.engine.check_idempotency::<CurrencyTransferResult>(
             realm_id,
-            &system_owner,
-            None,
-            currency_id,
-            CurrencyBucket::Free,
-            None,
-            true,
-        );
+            idempotency_key,
+            &req_hash,
+        )? {
+            return Ok(cached);
+        }
 
-        let player_key = player_currency_account_key(
-            realm_id,
-            &subj_str,
-            character_id.as_ref(),
-            currency_id,
-            bucket,
-            expires_at,
-        );
-        self.engine.ensure_currency_account(
-            player_key.clone(),
-            realm_id,
-            &subj_acct,
-            character_id,
-            currency_id,
-            bucket,
-            expires_at,
-            false,
-        );
+        if let Some(provider) = provider_tx_id
+            && self
+                .engine
+                .iap_grants
+                .contains_key(&(realm_id.clone(), provider.clone()))
+        {
+            return Err(EconomyError::IdempotencyConflict {
+                key: provider.to_string(),
+            });
+        }
 
-        let postings = vec![
-            CurrencyPosting {
-                account_key: sink_key,
-                delta: -amount,
-            },
-            CurrencyPosting {
-                account_key: player_key,
-                delta: amount,
-            },
-        ];
+        let sp = self.engine.begin();
+        let res = (|| -> Result<CurrencyTransferResult> {
+            let subj = self.engine.ensure_subject(realm_id, account_id, now);
+            let subj_str = subj.to_string();
+            let subj_acct = AccountId::new(subj_str.clone())?;
+
+            let routing_seed = self.engine.next_seq();
+            let sink_key = system_sink_stripe(realm_id, "mint", currency_id, routing_seed);
+            let system_owner = AccountId::new("system")?;
+            self.engine.ensure_currency_account(
+                sink_key.clone(),
+                realm_id,
+                &system_owner,
+                None,
+                currency_id,
+                CurrencyBucket::Free,
+                None,
+                true,
+            );
+
+            let player_key = player_currency_account_key(
+                realm_id,
+                &subj_str,
+                character_id.as_ref(),
+                currency_id,
+                bucket,
+                expires_at,
+            );
+            self.engine.ensure_currency_account(
+                player_key.clone(),
+                realm_id,
+                &subj_acct,
+                character_id.clone(),
+                currency_id,
+                bucket,
+                expires_at,
+                false,
+            );
+
+            let postings = vec![
+                CurrencyPosting {
+                    account_key: sink_key,
+                    delta: -amount,
+                },
+                CurrencyPosting {
+                    account_key: player_key,
+                    delta: amount,
+                },
+            ];
+            self.engine
+                .apply_postings(realm_id, currency_id, &postings)?;
+
+            let tx_id = self.engine.new_tx_id(now);
+            self.engine.record_event(
+                realm_id,
+                tx_id,
+                corr,
+                None,
+                Some(idempotency_key),
+                Some(ctx.operator_id.to_string()),
+                None,
+                EventSource::GmCli,
+                EventType::CurrencyGranted,
+                Some(ctx.reason.clone()),
+                None,
+                Some(json!({
+                    "provider_tx_id": provider_tx_id,
+                    "subject_id": subj,
+                    "currency_id": currency_id,
+                    "bucket": bucket,
+                    "expires_at": expires_at,
+                    "amount": amount,
+                    "postings": &postings,
+                })),
+                vec![EntityRef::new(EntityType::Account, subj_str)],
+                now,
+            );
+            if let Some(provider_tx_id) = provider_tx_id {
+                self.engine.iap_grants.insert(
+                    (realm_id.clone(), provider_tx_id.clone()),
+                    IapGrantRecord {
+                        provider_tx_id: provider_tx_id.clone(),
+                        realm_id: realm_id.clone(),
+                        tx_id,
+                        subject_id: subj,
+                        account_id: Some(account_id.clone()),
+                        character_id,
+                        currency_id: currency_id.clone(),
+                        bucket,
+                        expires_at,
+                        amount,
+                        granted_at: now,
+                        clawed_back_at: None,
+                    },
+                );
+            }
+            Ok(CurrencyTransferResult { tx_id, postings })
+        })();
         self.engine
-            .apply_postings(realm_id, currency_id, &postings)?;
-
-        let tx_id = self.engine.new_tx_id(now);
-        self.engine.record_event(
-            realm_id,
-            tx_id,
-            corr,
-            None,
-            Some(idempotency_key),
-            Some(ctx.operator_id.to_string()),
-            None,
-            EventSource::GmCli,
-            EventType::CurrencyGranted,
-            Some(ctx.reason.clone()),
-            None,
-            Some(json!({ "subject_id": subj, "currency_id": currency_id, "bucket": bucket, "amount": amount })),
-            vec![EntityRef::new(EntityType::Account, subj_str)],
-            now,
-        );
-        let res = CurrencyTransferResult { tx_id, postings };
-        self.engine
-            .store_idempotency(realm_id, idempotency_key, req_hash, &res, now)?;
-        Ok(res)
+            .seal(sp, res, realm_id, idempotency_key, req_hash, now)
     }
 
     /// Force-unlocks a custom-locked item (refuses open trade locks so trade escrow never breaks).
@@ -3237,6 +3757,29 @@ impl MemoryAdminOps<'_> {
         Ok(updated)
     }
 
+    /// Changes only the fields `patch` carries, returning the resulting rule. A template
+    /// without a rule gets one only when `patch` carries every field.
+    ///
+    /// # Errors
+    /// `InvalidInput` when `patch` is empty, sets a stack size below 1, or omits fields of a
+    /// template that has no rule yet.
+    pub fn patch_template_rule(
+        &mut self,
+        ctx: &AdminContext,
+        realm_id: &RealmId,
+        template_id: &TemplateId,
+        patch: TemplateRulePatch,
+    ) -> Result<TemplateRule> {
+        patch.validate()?;
+        let previous = self
+            .engine
+            .template_rules
+            .get(&(realm_id.clone(), template_id.clone()));
+        let rule = patch.apply(previous, realm_id, template_id)?;
+        self.set_template_rule(ctx, rule.clone())?;
+        Ok(rule)
+    }
+
     /// Sets or updates a live-patch template rule.
     pub fn set_template_rule(&mut self, ctx: &AdminContext, rule: TemplateRule) -> Result<()> {
         if rule.max_stack_size <= 0 {
@@ -3251,8 +3794,7 @@ impl MemoryAdminOps<'_> {
         if rule.frozen {
             self.engine
                 .breakers
-                .entry(realm_id.clone())
-                .or_default()
+                .get_or_insert_with(realm_id.clone(), CircuitBreakers::default)
                 .frozen_templates
                 .insert(template_id.clone());
         } else if let Some(b) = self.engine.breakers.get_mut(&realm_id) {
@@ -3288,7 +3830,10 @@ impl MemoryAdminOps<'_> {
     /// Pauses or unpauses all trading in `realm_id`.
     pub fn set_trading_paused(&mut self, ctx: &AdminContext, realm_id: &RealmId, paused: bool) {
         let now = self.engine.clock.now();
-        let entry = self.engine.breakers.entry(realm_id.clone()).or_default();
+        let entry = self
+            .engine
+            .breakers
+            .get_or_insert_with(realm_id.clone(), CircuitBreakers::default);
         entry.trading_paused_reason = paused.then(|| ctx.reason.clone());
         let tx_id = self.engine.new_tx_id(now);
         let corr = self.engine.new_correlation_id(now);
@@ -3314,12 +3859,27 @@ impl MemoryAdminOps<'_> {
     }
 
     /// Pauses or unpauses auctions in `realm_id`.
+    ///
+    /// While paused, expired listings are not settled and held payouts are not released. Resuming
+    /// moves the deadline of every listing that was live when the pause began by the length of
+    /// the pause.
     pub fn set_auctions_paused(&mut self, ctx: &AdminContext, realm_id: &RealmId, paused: bool) {
         let now = self.engine.clock.now();
-        let entry = self.engine.breakers.entry(realm_id.clone()).or_default();
+        let entry = self
+            .engine
+            .breakers
+            .get_or_insert_with(realm_id.clone(), CircuitBreakers::default);
         entry.auctions_paused_reason = paused.then(|| ctx.reason.clone());
         let tx_id = self.engine.new_tx_id(now);
         let corr = self.engine.new_correlation_id(now);
+        if paused {
+            self.engine
+                .auction_pauses
+                .get_or_insert_with(realm_id.clone(), || now);
+        } else if let Some(paused_at) = self.engine.auction_pauses.remove(realm_id) {
+            self.engine
+                .extend_auctions_after_pause(ctx, realm_id, paused_at, tx_id, corr, now);
+        }
         self.engine.record_event(
             realm_id,
             tx_id,
@@ -3351,7 +3911,10 @@ impl MemoryAdminOps<'_> {
     ) {
         let now = self.engine.clock.now();
         let subj = self.engine.ensure_subject(realm_id, account_id, now);
-        let entry = self.engine.breakers.entry(realm_id.clone()).or_default();
+        let entry = self
+            .engine
+            .breakers
+            .get_or_insert_with(realm_id.clone(), CircuitBreakers::default);
         if quarantined {
             entry
                 .quarantined_accounts
@@ -3436,6 +3999,9 @@ pub struct MemorySweeperOps<'a> {
 
 impl MemorySweeperOps<'_> {
     /// Expires up to `batch_size` overdue open trades, releasing locks and refunding exact escrow legs.
+    ///
+    /// Like every sweep, a row that fails is left untouched, recorded as a rejected attempt, and
+    /// skipped without blocking the others. The result counts completed rows only.
     pub fn sweep_expired_trades(&mut self, batch_size: usize) -> Result<usize> {
         let now = self.engine.clock.now();
         let expired: Vec<TradeSession> = self
@@ -3443,15 +4009,18 @@ impl MemorySweeperOps<'_> {
             .trades
             .values()
             .filter(|t| t.status == TradeStatus::Open && t.expires_at <= now)
-            .take(batch_size)
             .cloned()
             .collect();
 
-        let count = expired.len();
+        let mut count = 0;
         for trade in expired {
+            if count == batch_size {
+                break;
+            }
             let tx_id = self.engine.new_tx_id(now);
             let corr = self.engine.new_correlation_id(now);
-            self.engine.release_trade_escrow_and_locks(
+            let sp = self.engine.begin();
+            let res = self.engine.release_trade_escrow_and_locks(
                 &trade,
                 TradeStatus::Expired,
                 EventType::TradeExpired,
@@ -3461,7 +4030,21 @@ impl MemorySweeperOps<'_> {
                 corr,
                 None,
                 now,
-            )?;
+            );
+            match self.engine.end(sp, res) {
+                Ok(()) => count += 1,
+                Err(err) => self.engine.record_rejection(
+                    &trade.realm_id,
+                    corr,
+                    None,
+                    None,
+                    Some(EntityType::Trade),
+                    Some(trade.trade_id.to_string()),
+                    "sweep_expired_trades",
+                    &err,
+                    now,
+                ),
+            }
         }
         Ok(count)
     }
@@ -3515,12 +4098,30 @@ impl MemorySweeperOps<'_> {
         cleared
     }
 
-    /// Prunes expired idempotency records.
+    /// Prunes expired idempotency records, returning how many, and used tokens that have expired.
     pub fn prune_idempotency_keys(&mut self) -> usize {
         let now = self.engine.clock.now();
-        let before = self.engine.idempotency.len();
-        self.engine.idempotency.retain(|_, v| v.expires_at > now);
-        before - self.engine.idempotency.len()
+        let expired: Vec<_> = self
+            .engine
+            .idempotency
+            .iter()
+            .filter(|(_, record)| record.expires_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            self.engine.idempotency.remove(key);
+        }
+        let forgotten: Vec<_> = self
+            .engine
+            .used_tokens
+            .iter()
+            .filter(|(_, expires_at)| **expires_at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &forgotten {
+            self.engine.used_tokens.remove(id);
+        }
+        expired.len()
     }
 }
 
@@ -3549,7 +4150,8 @@ impl MemoryDebugOps<'_> {
         )
     }
 
-    /// Full lineage timeline of an item instance across mint, splits, merges, locks, and trades.
+    /// Timeline of an item stack and of everything it was split, merged, or crafted from and
+    /// into. See [`ItemLineage`] for which part of a relative's life is included.
     pub fn trace_item(
         &self,
         realm_id: &RealmId,
@@ -3557,15 +4159,55 @@ impl MemoryDebugOps<'_> {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<CursorPage<TimelineEntry>> {
-        self.timeline_for(
+        let links: Vec<LineageLink> = self
+            .engine
+            .events
+            .iter()
+            .filter(|e| &e.realm_id == realm_id)
+            .filter_map(|e| {
+                LineageLink::from_event(
+                    e.event_type,
+                    e.occurred_at,
+                    e.state_before.as_ref(),
+                    e.state_after.as_ref(),
+                )
+            })
+            .collect();
+        let mut lineage = ItemLineage::new(instance_id);
+        while !lineage.take_frontier().is_empty() {
+            for link in &links {
+                lineage.absorb(link);
+            }
+        }
+        let windows: Vec<(String, LineageWindow)> = lineage
+            .windows()
+            .into_iter()
+            .map(|w| (w.item.to_string(), w))
+            .collect();
+        let belongs = |id: &str, at: DateTime<Utc>| {
+            windows.iter().any(|(item, w)| {
+                item == id && w.from.is_none_or(|f| at >= f) && w.to.is_none_or(|t| at <= t)
+            })
+        };
+        let mut page = self.timeline_where(
             realm_id,
-            EntityType::Item,
-            &instance_id.to_string(),
-            None,
-            None,
             cursor,
             limit,
-        )
+            |ev| {
+                ev.entity_refs.iter().any(|r| {
+                    r.entity_type == EntityType::Item && belongs(&r.entity_id, ev.occurred_at)
+                })
+            },
+            |rej| {
+                rej.entity_type == Some(EntityType::Item)
+                    && rej
+                        .entity_id
+                        .as_deref()
+                        .is_some_and(|id| belongs(id, rej.occurred_at))
+            },
+        )?;
+        page.truncated = lineage.is_truncated();
+        Ok(page)
     }
 
     /// Unified timeline of an account (or opaque `SubjectId` string) in `realm_id` within `[from, to]`.
@@ -3605,6 +4247,36 @@ impl MemoryDebugOps<'_> {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<CursorPage<TimelineEntry>> {
+        let within = |at: DateTime<Utc>| from.is_none_or(|f| at >= f) && to.is_none_or(|t| at <= t);
+        self.timeline_where(
+            realm_id,
+            cursor,
+            limit,
+            |ev| {
+                within(ev.occurred_at)
+                    && ev
+                        .entity_refs
+                        .iter()
+                        .any(|r| r.entity_type == entity_type && r.entity_id == entity_id)
+            },
+            |rej| {
+                let matches_entity = rej.entity_type == Some(entity_type)
+                    && rej.entity_id.as_deref() == Some(entity_id);
+                let matches_actor = entity_type == EntityType::Account
+                    && rej.actor_account_id.as_ref().map(AccountId::as_str) == Some(entity_id);
+                within(rej.occurred_at) && (matches_entity || matches_actor)
+            },
+        )
+    }
+
+    fn timeline_where(
+        &self,
+        realm_id: &RealmId,
+        cursor: Option<&str>,
+        limit: usize,
+        event_matches: impl Fn(&EconomyEvent) -> bool,
+        rejection_matches: impl Fn(&RejectedAttempt) -> bool,
+    ) -> Result<CursorPage<TimelineEntry>> {
         let parsed_cursor = match cursor {
             Some(c) => {
                 let (ts_str, id_str) =
@@ -3626,40 +4298,18 @@ impl MemoryDebugOps<'_> {
 
         let mut entries = Vec::new();
         for ev in &self.engine.events {
-            if &ev.realm_id != realm_id {
-                continue;
-            }
-            if from.is_some_and(|f| ev.occurred_at < f) || to.is_some_and(|t| ev.occurred_at > t) {
-                continue;
-            }
-            if parsed_cursor.is_some_and(|(ct, cid)| (ev.occurred_at, ev.event_id) <= (ct, cid)) {
-                continue;
-            }
-            if ev
-                .entity_refs
-                .iter()
-                .any(|r| r.entity_type == entity_type && r.entity_id == entity_id)
+            if &ev.realm_id == realm_id
+                && parsed_cursor.is_none_or(|cursor| (ev.occurred_at, ev.event_id) > cursor)
+                && event_matches(ev)
             {
                 entries.push(TimelineEntry::Committed(ev.clone()));
             }
         }
         for rej in &self.engine.rejected_attempts {
-            if &rej.realm_id != realm_id {
-                continue;
-            }
-            if from.is_some_and(|f| rej.occurred_at < f) || to.is_some_and(|t| rej.occurred_at > t)
+            if &rej.realm_id == realm_id
+                && parsed_cursor.is_none_or(|cursor| (rej.occurred_at, rej.attempt_id) > cursor)
+                && rejection_matches(rej)
             {
-                continue;
-            }
-            if parsed_cursor.is_some_and(|(ct, cid)| (rej.occurred_at, rej.attempt_id) <= (ct, cid))
-            {
-                continue;
-            }
-            let matches_entity =
-                rej.entity_type == Some(entity_type) && rej.entity_id.as_deref() == Some(entity_id);
-            let matches_actor = entity_type == EntityType::Account
-                && rej.actor_account_id.as_ref().map(AccountId::as_str) == Some(entity_id);
-            if matches_entity || matches_actor {
                 entries.push(TimelineEntry::Rejected(rej.clone()));
             }
         }
@@ -3676,6 +4326,7 @@ impl MemoryDebugOps<'_> {
         Ok(CursorPage {
             items: entries,
             next_cursor,
+            truncated: false,
         })
     }
 }

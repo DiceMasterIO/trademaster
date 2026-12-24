@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:${POSTGRES_VERSION:-18}
+    # Docker allows 64 MB by default, which parallel queries of the test suite can exhaust.
+    shm_size: 1gb
     environment:
       POSTGRES_USER: trademaster
       POSTGRES_PASSWORD: trademaster_dev_password

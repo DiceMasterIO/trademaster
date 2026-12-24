@@ -1,0 +1,7 @@
+What happens when your game grows? <break time="1.2s" />
+
+You add game servers. They keep nothing important to themselves, so you can start as many as you need. <break time="1.2s" />
+
+They all share one database, and that is the honest limit. We show you what we measured, on the machine we measured it on. <break time="1.2s" />
+
+And when one is not enough, each world of your game can have its own.

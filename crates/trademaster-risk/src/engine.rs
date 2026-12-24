@@ -1,216 +1,146 @@
-//! PostgreSQL async outbox consumer, 10% trimmed-median baseline aggregator,
-//! automated mitigation triggers (Delayed Payout Hold & optional auto-quarantine),
-//! and GM risk flag triage APIs.
+//! PostgreSQL outbox consumer applying the anti-RMT rules, automated mitigation (delayed
+//! payout holds and optional quarantine), and GM risk flag triage APIs.
 
+use crate::baselines;
+use crate::edges::{self, EdgeSource, NewEdge};
+use crate::events::{RiskEvent, Sale, Trade, Transfer};
+use crate::flags::Finding;
+use crate::graph::{GraphSignals, evaluate_graph_signals};
 use crate::rules::{
-    AuctionSaleSignal, ConfidenceLevel, ContextTags, MarketPriceBaseline, RiskAction, RiskConfig,
-    RiskFlag, RiskFlagStatus, RiskSeverity, compute_trimmed_median, evaluate_auction_sale,
-    evaluate_graph_signals, evaluate_p2p_transfer,
+    AuctionSaleSignal, ConfidenceLevel, ContextTags, Giver, ItemValuation, MarketPriceBaseline,
+    P2pSide, RiskConfig, RiskEvaluation, RiskFlag, evaluate_auction_sale, evaluate_p2p_trade,
+    one_sided_giver,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
-use trademaster_domain::events::OUTBOX_SCHEMA_VERSION;
-use trademaster_domain::{
-    AccountId, AdminContext, CurrencyId, EconomyError, EntityRef, EntityType, EventId, EventSource,
-    EventType, FlagId, ListingId, OperatorId, RealmId, Result, TemplateId, TxId,
-};
-use trademaster_pg::PgEconomy;
-use trademaster_pg::migrate::advisory_lock_key;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+use trademaster_domain::events::OutboxEvent;
+use trademaster_domain::{CurrencyId, EconomyError, RealmId, Result, TemplateId};
+use trademaster_pg::error::map_sqlx_error;
+use trademaster_pg::outbox::MAX_CONSUMER_ID_LEN;
+use trademaster_pg::stmt::{self, SqlText};
+use trademaster_pg::{OutboxCursor, PgEconomy, TxFailure, TxResult};
 use uuid::Uuid;
 
-fn map_err(e: sqlx::Error) -> EconomyError {
-    EconomyError::Internal {
-        message: format!("risk storage error: {e}"),
+const MAX_BATCH: i64 = 500;
+/// Statement timeouts after which an event is evaluated without the transfer rules.
+const MAX_TIMEOUTS: i32 = 3;
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Failures on a working database after which an event is given up on.
+const MAX_ATTEMPTS: u32 = 3;
+
+pub(crate) fn map_err(e: sqlx::Error) -> EconomyError {
+    match map_sqlx_error(e) {
+        EconomyError::Internal { message } => EconomyError::Internal {
+            message: format!("risk storage error: {message}"),
+        },
+        other => other,
     }
 }
 
 /// Asynchronous anti-RMT & anomaly flagging engine consuming Trademaster's transactional outbox.
 #[derive(Clone)]
 pub struct RiskEngine {
-    economy: PgEconomy,
-    config: RiskConfig,
+    pub(crate) economy: PgEconomy,
+    pub(crate) config: RiskConfig,
+    last_housekeeping: Arc<Mutex<Option<Instant>>>,
+}
+
+/// Outcome of [`RiskEngine::poll_outbox_fallible`].
+#[derive(Debug)]
+pub struct RiskPoll<E> {
+    /// Flags raised or escalated.
+    pub flags: Vec<RiskFlag>,
+    /// Events evaluated and acknowledged, whether they raised a flag or not.
+    pub evaluated: usize,
+    /// Events read from the outbox, including those no rule looks at. When it reaches the
+    /// batch size, more are probably waiting.
+    pub read: usize,
+    /// The resolver's error that ended the batch early. Its event and those after it were not
+    /// touched and are read again by the next poll.
+    pub stopped_by: Option<E>,
+    /// Why the database could not finish the batch, usually that it was busy. The remaining
+    /// events are not lost: the next poll reads them again.
+    pub interrupted_by: Option<EconomyError>,
+}
+
+/// An event some rule looks at.
+pub(crate) struct Relevant {
+    pub event: OutboxEvent,
+    pub parsed: RiskEvent,
+}
+
+/// What reading an event gave: something to evaluate, `None` when no rule looks at it, or why
+/// it cannot be read.
+type Reading = std::result::Result<Option<Box<Relevant>>, String>;
+
+enum Work {
+    Evaluate(Box<Relevant>, ContextTags),
+    SetAside(String),
+}
+
+/// Whether an event is related to other transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferRules {
+    Apply,
+    /// Used when relating it takes longer than the database allows.
+    Skip,
+}
+
+/// How much of an event to attempt.
+enum Attempt<'a> {
+    Full,
+    /// Everything but the transfer rules, noting why in a dead letter.
+    WithoutTransferRules(&'a str),
+    /// Nothing but the dead letter.
+    GiveUp(&'a str),
+}
+
+/// Events read for a batch, with how often each hit the statement timeout before.
+type Batch = Vec<(OutboxCursor, Reading, i32)>;
+
+/// What became of one event.
+enum Step {
+    Done(Vec<RiskFlag>),
+    /// Another worker of the same consumer is already past it; this event comes next.
+    Overtaken(Option<OutboxCursor>),
+    /// Another worker of the same consumer is evaluating right now.
+    Elsewhere,
 }
 
 impl RiskEngine {
     /// Creates a new [`RiskEngine`] backed by `economy` and `config`.
-    pub fn new(economy: PgEconomy, config: RiskConfig) -> Self {
-        Self { economy, config }
-    }
-
-    fn sql(&self, template: &str) -> String {
-        template.replace("{{S}}", &self.economy.config().schema)
-    }
-
-    async fn now(&self) -> Result<DateTime<Utc>> {
-        match &self.economy.config().clock {
-            trademaster_pg::ClockSource::PostgresServerTime => {
-                let ts: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-                    .fetch_one(self.economy.pool())
-                    .await
-                    .map_err(map_err)?;
-                Ok(ts)
-            }
-            trademaster_pg::ClockSource::Injected(c) => Ok(c.now()),
-        }
-    }
-
-    /// Recomputes 10% trimmed-median rolling baselines (`short`: 24h, `med`: 7d) from
-    /// `auction_sales_history` under a schema-scoped advisory lock (`pg_try_advisory_xact_lock`).
     ///
-    /// Respects any active patch-day `discovery_until > now` windows by keeping those templates `'unpriced'`.
+    /// An unusable `config` is reported by the first poll; see [`RiskConfig::validate`].
+    pub fn new(economy: PgEconomy, config: RiskConfig) -> Self {
+        Self {
+            economy,
+            config,
+            last_housekeeping: Arc::default(),
+        }
+    }
+
+    pub(crate) fn sql(&self, template: &str) -> SqlText {
+        self.economy.sql(template)
+    }
+
+    /// Recomputes 10% trimmed-median rolling baselines (`short`: 24h, `med`: 7d) from auction
+    /// sales, and marks items without sales in the last 7 days as unpriced. Returns the number
+    /// of baselines computed, or 0 when another process is refreshing them right now.
+    ///
+    /// Sales from before a template's last market reset and sales that were rolled back do not
+    /// count. During a discovery window the template stays `'unpriced'`.
     pub async fn refresh_baselines(&self) -> Result<usize> {
-        let mut tx = self.economy.pool().begin().await.map_err(map_err)?;
-        let lock_key = advisory_lock_key(&self.economy.config().schema, "risk_refresh_baselines");
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_err)?;
-        if !acquired {
-            tx.commit().await.map_err(map_err)?;
-            return Ok(0);
-        }
-
-        let now = self.now().await?;
-        let short_cutoff = now - Duration::hours(24);
-        let med_cutoff = now - Duration::days(7);
-
-        let rows = sqlx::query(&self.sql(
-            "SELECT realm_id, template_id, valuation_bucket, currency_id, \
-                    unit_price, buyer_subject_id, sold_at \
-             FROM {{S}}.auction_sales_history \
-             WHERE sold_at >= $1",
-        ))
-        .bind(med_cutoff)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_err)?;
-
-        #[derive(Default)]
-        struct Acc {
-            short_prices: Vec<i64>,
-            short_buyers: BTreeSet<Uuid>,
-            med_prices: Vec<i64>,
-            med_buyers: BTreeSet<Uuid>,
-        }
-        let mut grouped: BTreeMap<(String, String, String, String), Acc> = BTreeMap::new();
-        for r in rows {
-            let key = (
-                r.try_get::<String, _>("realm_id").map_err(map_err)?,
-                r.try_get::<String, _>("template_id").map_err(map_err)?,
-                r.try_get::<String, _>("valuation_bucket")
-                    .map_err(map_err)?,
-                r.try_get::<String, _>("currency_id").map_err(map_err)?,
-            );
-            let price: i64 = r.try_get("unit_price").map_err(map_err)?;
-            let buyer: Uuid = r.try_get("buyer_subject_id").map_err(map_err)?;
-            let sold_at: DateTime<Utc> = r.try_get("sold_at").map_err(map_err)?;
-            let acc = grouped.entry(key).or_default();
-            acc.med_prices.push(price);
-            acc.med_buyers.insert(buyer);
-            if sold_at >= short_cutoff {
-                acc.short_prices.push(price);
-                acc.short_buyers.insert(buyer);
-            }
-        }
-
-        // Preserve any active patch-day discovery_until windows.
-        let mut discovery_windows: BTreeMap<(String, String, String, String), DateTime<Utc>> =
-            BTreeMap::new();
-        for r in sqlx::query(&self.sql(
-            "SELECT realm_id, template_id, valuation_bucket, currency_id, discovery_until \
-             FROM {{S}}.market_price_baselines \
-             WHERE discovery_until IS NOT NULL AND discovery_until > $1",
-        ))
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_err)?
-        {
-            let key = (
-                r.try_get::<String, _>("realm_id").map_err(map_err)?,
-                r.try_get::<String, _>("template_id").map_err(map_err)?,
-                r.try_get::<String, _>("valuation_bucket")
-                    .map_err(map_err)?,
-                r.try_get::<String, _>("currency_id").map_err(map_err)?,
-            );
-            let until: DateTime<Utc> = r.try_get("discovery_until").map_err(map_err)?;
-            discovery_windows.insert(key, until);
-        }
-
-        let upsert_sql = self.sql(
-            "INSERT INTO {{S}}.market_price_baselines \
-             (realm_id, template_id, valuation_bucket, currency_id, \
-              short_median_price, short_sample_size, short_unique_buyers, \
-              med_median_price, med_sample_size, med_unique_buyers, \
-              confidence_level, discovery_until, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (realm_id, template_id, valuation_bucket, currency_id) DO UPDATE \
-             SET short_median_price = EXCLUDED.short_median_price, \
-                 short_sample_size = EXCLUDED.short_sample_size, \
-                 short_unique_buyers = EXCLUDED.short_unique_buyers, \
-                 med_median_price = EXCLUDED.med_median_price, \
-                 med_sample_size = EXCLUDED.med_sample_size, \
-                 med_unique_buyers = EXCLUDED.med_unique_buyers, \
-                 confidence_level = EXCLUDED.confidence_level, \
-                 discovery_until = EXCLUDED.discovery_until, \
-                 updated_at = EXCLUDED.updated_at",
-        );
-
-        let updated_count = grouped.len();
-        for (key, mut acc) in grouped {
-            let short_med = compute_trimmed_median(&mut acc.short_prices);
-            let med_med = compute_trimmed_median(&mut acc.med_prices);
-            let short_n = i32::try_from(acc.short_prices.len()).unwrap_or(i32::MAX);
-            let short_u = i32::try_from(acc.short_buyers.len()).unwrap_or(i32::MAX);
-            let med_n = i32::try_from(acc.med_prices.len()).unwrap_or(i32::MAX);
-            let med_u = i32::try_from(acc.med_buyers.len()).unwrap_or(i32::MAX);
-            let disc = discovery_windows.get(&key).copied();
-
-            let tmp = MarketPriceBaseline {
-                realm_id: RealmId::new(key.0.clone())?,
-                template_id: TemplateId::new(key.1.clone())?,
-                valuation_bucket: key.2.clone(),
-                currency_id: CurrencyId::new(key.3.clone())?,
-                short_median_price: short_med,
-                short_sample_size: short_n,
-                short_unique_buyers: short_u,
-                med_median_price: med_med,
-                med_sample_size: med_n,
-                med_unique_buyers: med_u,
-                confidence_level: ConfidenceLevel::Unpriced,
-                discovery_until: disc,
-                updated_at: now,
-            };
-            let (_, confidence) = tmp.active_fmv(now);
-
-            sqlx::query(&upsert_sql)
-                .bind(&key.0)
-                .bind(&key.1)
-                .bind(&key.2)
-                .bind(&key.3)
-                .bind(short_med)
-                .bind(short_n)
-                .bind(short_u)
-                .bind(med_med)
-                .bind(med_n)
-                .bind(med_u)
-                .bind(confidence.as_str())
-                .bind(disc)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_err)?;
-        }
-
-        tx.commit().await.map_err(map_err)?;
-        Ok(updated_count)
+        baselines::refresh(&self.economy).await
     }
 
     /// Reads a stored [`MarketPriceBaseline`] for `(realm, template, bucket, currency)`.
+    ///
+    /// While a template is in its discovery window, buckets and currencies without a stored
+    /// baseline are reported as unpriced rather than missing.
     pub async fn get_baseline(
         &self,
         realm_id: &RealmId,
@@ -218,57 +148,51 @@ impl RiskEngine {
         valuation_bucket: &str,
         currency_id: &CurrencyId,
     ) -> Result<Option<MarketPriceBaseline>> {
-        let sql = self.sql(
-            "SELECT realm_id, template_id, valuation_bucket, currency_id, \
-                    short_median_price, short_sample_size, short_unique_buyers, \
-                    med_median_price, med_sample_size, med_unique_buyers, \
-                    confidence_level, discovery_until, updated_at \
-             FROM {{S}}.market_price_baselines \
-             WHERE realm_id = $1 AND template_id = $2 AND valuation_bucket = $3 AND currency_id = $4",
-        );
-        let Some(r) = sqlx::query(&sql)
-            .bind(realm_id.as_str())
-            .bind(template_id.as_str())
-            .bind(valuation_bucket)
-            .bind(currency_id.as_str())
-            .fetch_optional(self.economy.pool())
-            .await
-            .map_err(map_err)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(MarketPriceBaseline {
-            realm_id: RealmId::new(r.try_get::<String, _>("realm_id").map_err(map_err)?)?,
-            template_id: TemplateId::new(r.try_get::<String, _>("template_id").map_err(map_err)?)?,
-            valuation_bucket: r.try_get("valuation_bucket").map_err(map_err)?,
-            currency_id: CurrencyId::new(r.try_get::<String, _>("currency_id").map_err(map_err)?)?,
-            short_median_price: r.try_get("short_median_price").map_err(map_err)?,
-            short_sample_size: r.try_get("short_sample_size").map_err(map_err)?,
-            short_unique_buyers: r.try_get("short_unique_buyers").map_err(map_err)?,
-            med_median_price: r.try_get("med_median_price").map_err(map_err)?,
-            med_sample_size: r.try_get("med_sample_size").map_err(map_err)?,
-            med_unique_buyers: r.try_get("med_unique_buyers").map_err(map_err)?,
-            confidence_level: ConfidenceLevel::from_str(
-                &r.try_get::<String, _>("confidence_level")
-                    .map_err(map_err)?,
-            )?,
-            discovery_until: r.try_get("discovery_until").map_err(map_err)?,
-            updated_at: r.try_get("updated_at").map_err(map_err)?,
-        }))
+        let (mut tx, now) = self.economy.begin_read_tx().await?;
+        let found = baselines::load_in_tx(
+            &self.economy,
+            &mut tx,
+            realm_id,
+            &[(template_id, valuation_bucket)],
+            Some(currency_id),
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(found.into_iter().next())
     }
 
-    /// Consumes up to `batch_size` new events from `outbox_events` for `consumer_id`, evaluates
-    /// all 7 anti-RMT rules across auction sales, direct currency transfers, and P2P trades,
-    /// persists any triggered [`RiskFlag`]s (alongside forensic timeline & webhook outbox events),
-    /// and applies configured mitigations (Delayed Payout Holds and optional Critical auto-quarantine).
+    /// Consumes up to `batch_size` (at most 500) new events for `consumer_id`, evaluates all 7
+    /// anti-RMT rules across auction sales, direct currency transfers, and P2P trades, persists
+    /// any triggered [`RiskFlag`]s (alongside forensic timeline & webhook outbox events), and
+    /// applies configured mitigations (Delayed Payout Holds and optional Critical quarantine).
+    ///
+    /// Each event is evaluated in a transaction of its own that also contains its flags, their
+    /// mitigation, and the consumer's position, so it takes effect exactly once however many
+    /// workers share a `consumer_id` and wherever they are interrupted. A worker that finds
+    /// another one at work returns early instead of waiting for it. Different consumer ids
+    /// evaluate the same events independently. An event that cannot be processed is recorded
+    /// (see [`Self::list_dead_letters`]) and skipped.
+    ///
+    /// The position is kept in the outbox under `risk:<consumer_id>`. A consumer that is not
+    /// used any more holds back pruning until `economy.outbox().unregister(..)` removes it.
+    ///
+    /// # Errors
+    /// Fails without losing events when the database is busy or unavailable. When that
+    /// happens after some events were completed, their flags are returned and the rest of the
+    /// batch is left for the next call. A short or empty result therefore does not prove that
+    /// nothing is waiting; [`Self::poll_outbox_fallible`] tells the difference.
     pub async fn poll_outbox(&self, consumer_id: &str, batch_size: i64) -> Result<Vec<RiskFlag>> {
         self.poll_outbox_with_context(consumer_id, batch_size, |_, _| ContextTags::default())
             .await
     }
 
     /// Like [`Self::poll_outbox`], allowing the host game to attach optional contextual
-    /// [`ContextTags`] (`same_guild`, `friend_days`, `min_account_age_days`) per `(realm_id, involved_subjects)`
-    /// as score dampeners or new-account risk multipliers.
+    /// [`ContextTags`] (`same_guild`, `friend_days`, `min_account_age_days`) per
+    /// `(realm_id, involved_subjects)` as score dampeners or new-account risk multipliers.
+    ///
+    /// The resolver is called once per evaluated event, before its transaction begins. When it
+    /// can fail, use [`Self::poll_outbox_fallible`].
     pub async fn poll_outbox_with_context<F>(
         &self,
         consumer_id: &str,
@@ -278,966 +202,837 @@ impl RiskEngine {
     where
         F: FnMut(&RealmId, &[String]) -> ContextTags,
     {
-        let now = self.now().await?;
-        let limit = batch_size.clamp(1, 500);
+        let poll = self
+            .poll_outbox_fallible(consumer_id, batch_size, |realm, involved| {
+                Ok::<_, std::convert::Infallible>(context_resolver(realm, involved))
+            })
+            .await?;
+        Ok(poll.flags)
+    }
 
-        let cur_row = sqlx::query(&self.sql(
-            "SELECT last_occurred_at, last_outbox_id FROM {{S}}.risk_consumer_state WHERE consumer_id = $1",
-        ))
-        .bind(consumer_id)
-        .fetch_optional(self.economy.pool())
-        .await
-        .map_err(map_err)?;
+    /// Like [`Self::poll_outbox_with_context`] for a resolver that can fail.
+    ///
+    /// An event is never judged without its tags, which could hold a payout or freeze a player
+    /// wrongly. The batch ends at the first failure, and everything done before it is returned
+    /// along with the error.
+    pub async fn poll_outbox_fallible<F, E>(
+        &self,
+        consumer_id: &str,
+        batch_size: i64,
+        mut context_resolver: F,
+    ) -> Result<RiskPoll<E>>
+    where
+        F: FnMut(&RealmId, &[String]) -> std::result::Result<ContextTags, E>,
+    {
+        self.config.validate()?;
+        let outbox_consumer = outbox_consumer_id(consumer_id)?;
+        self.economy.adopt_foreign_outbox_rows().await?;
+        let fetched = self
+            .fetch(&outbox_consumer, batch_size.clamp(1, MAX_BATCH))
+            .await?;
 
-        let (cur_ts, cur_id): (Option<DateTime<Utc>>, Option<Uuid>) = match cur_row {
-            Some(r) => (
-                r.try_get("last_occurred_at").map_err(map_err)?,
-                r.try_get("last_outbox_id").map_err(map_err)?,
-            ),
-            None => (None, None),
+        let mut poll = RiskPoll {
+            flags: Vec::new(),
+            evaluated: 0,
+            read: fetched.len(),
+            stopped_by: None,
+            interrupted_by: None,
         };
-
-        let events = sqlx::query(&self.sql(
-            "SELECT outbox_id, occurred_at, realm_id, event_type, aggregate_id, payload \
-             FROM {{S}}.outbox_events \
-             WHERE ($1::TIMESTAMPTZ IS NULL OR (occurred_at, outbox_id) > ($1, $2)) \
-             ORDER BY occurred_at ASC, outbox_id ASC \
-             LIMIT $3",
-        ))
-        .bind(cur_ts)
-        .bind(cur_id)
-        .bind(limit)
-        .fetch_all(self.economy.pool())
-        .await
-        .map_err(map_err)?;
-
-        let mut flags_created = Vec::new();
-        let mut last_seen: Option<(DateTime<Utc>, Uuid)> = None;
-
-        for row in events {
-            let outbox_id: Uuid = row.try_get("outbox_id").map_err(map_err)?;
-            let occurred_at: DateTime<Utc> = row.try_get("occurred_at").map_err(map_err)?;
-            let realm_id = RealmId::new(row.try_get::<String, _>("realm_id").map_err(map_err)?)?;
-            let event_type: String = row.try_get("event_type").map_err(map_err)?;
-            let aggregate_id: String = row.try_get("aggregate_id").map_err(map_err)?;
-            let payload: Value = row.try_get("payload").map_err(map_err)?;
-            last_seen = Some((occurred_at, outbox_id));
-
-            let state_after = payload.get("state_after").unwrap_or(&Value::Null);
-
-            if event_type == EventType::AuctionBuyout.as_str()
-                || (event_type == EventType::AuctionExpired.as_str()
-                    && state_after.get("sale_price").is_some())
-            {
-                let unit_price = state_after
-                    .get("unit_price")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let min_active = state_after
-                    .get("min_active_market_price")
-                    .and_then(Value::as_i64);
-                let cheaper_cnt = state_after
-                    .get("cheaper_active_count")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(0);
-                let created_at = state_after
-                    .get("listing_created_at")
-                    .and_then(Value::as_str)
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or(occurred_at);
-                let age_secs = (occurred_at - created_at).num_seconds().max(0);
-                let tpl = state_after
-                    .get("template_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| TemplateId::new(s).ok());
-                let cur = state_after
-                    .get("currency_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| CurrencyId::new(s).ok());
-                let bucket = state_after
-                    .get("valuation_bucket")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default");
-                let appraised_value = state_after
-                    .get("appraised_value")
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        state_after
-                            .get("delivered_item")
-                            .and_then(|d| d.get("metadata"))
-                            .and_then(|m| m.get("appraised_value"))
-                            .and_then(Value::as_i64)
-                    });
-
-                let seller_subj = state_after
-                    .get("seller_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let buyer_subj = state_after
-                    .get("buyer_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let involved: Vec<String> = [seller_subj.clone(), buyer_subj.clone()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let ctx_tags = context_resolver(&realm_id, &involved);
-
-                let baseline = match (&tpl, &cur) {
-                    (Some(t), Some(c)) => self.get_baseline(&realm_id, t, bucket, c).await?,
-                    _ => None,
-                };
-                let eval = evaluate_auction_sale(
-                    &self.config,
-                    &AuctionSaleSignal {
-                        unit_price,
-                        min_active_market_price: min_active,
-                        cheaper_active_count: cheaper_cnt,
-                        sale_age_secs: age_secs,
-                        baseline: baseline.as_ref(),
-                        appraised_value,
-                        now: occurred_at,
-                        context: &ctx_tags,
-                    },
-                );
-
-                if let Some(sev) = eval.severity {
-                    let flag = self
-                        .persist_flag(
-                            &realm_id,
-                            "auction_sale",
-                            &aggregate_id,
-                            involved.clone(),
-                            eval.score,
-                            sev,
-                            eval.rule_ids,
-                            eval.evidence,
-                            eval.action,
-                            occurred_at,
-                        )
-                        .await?;
-                    self.apply_mitigation(&realm_id, &flag, eval.action, Some(&aggregate_id), now)
-                        .await?;
-                    flags_created.push(flag);
+        let mut skipped: Option<OutboxCursor> = None;
+        let mut next: Option<OutboxCursor> = None;
+        for (cursor, reading, timeouts) in fetched {
+            // Another worker got ahead: go on where the consumer is now.
+            if next.is_some_and(|n| cursor < n) {
+                continue;
+            }
+            next = None;
+            let work = match reading {
+                Err(reason) => Work::SetAside(reason),
+                Ok(None) => {
+                    skipped = Some(cursor);
+                    continue;
                 }
-
-                // Also evaluate rolling 24h graph signals (`PAIR_STRUCTURING`, `MULE_FAN_OUT`, `WASH_CYCLE`).
-                if !buyer_subj.is_empty() && !seller_subj.is_empty() {
-                    let edges = self
-                        .load_recent_transfer_edges(&realm_id, occurred_at - Duration::hours(24))
-                        .await?;
-                    let g_eval = evaluate_graph_signals(
-                        &self.config,
-                        &buyer_subj,
-                        &seller_subj,
-                        &edges,
-                        &ctx_tags,
-                    );
-                    if let Some(sev) = g_eval.severity {
-                        let flag = self
-                            .persist_flag(
-                                &realm_id,
-                                "transfer_chain",
-                                &buyer_subj,
-                                involved,
-                                g_eval.score,
-                                sev,
-                                g_eval.rule_ids,
-                                g_eval.evidence,
-                                g_eval.action,
-                                occurred_at,
-                            )
-                            .await?;
-                        self.apply_mitigation(&realm_id, &flag, g_eval.action, None, now)
-                            .await?;
-                        flags_created.push(flag);
-                    }
-                }
-            } else if event_type == EventType::TradeCommitted.as_str() {
-                let init_subj = state_after
-                    .get("initiator_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let other_subj = state_after
-                    .get("counterparty_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let involved: Vec<String> = [init_subj.clone(), other_subj.clone()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let ctx_tags = context_resolver(&realm_id, &involved);
-
-                let (side_a_currency, primary_cur_a) =
-                    sum_currency_map(state_after.get("initiator_currency"));
-                let (side_b_currency, primary_cur_b) =
-                    sum_currency_map(state_after.get("counterparty_currency"));
-                let eval_currency = primary_cur_a
-                    .or(primary_cur_b)
-                    .and_then(|c| CurrencyId::new(c).ok())
-                    .or_else(|| CurrencyId::new("gold").ok());
-
-                let mut side_a_item_count = 0usize;
-                let mut side_b_item_count = 0usize;
-                let mut side_a_items_fmv = 0i64;
-                let mut side_b_items_fmv = 0i64;
-                let mut all_items_high_confidence = true;
-
-                if let Some(moves) = state_after.get("item_moves").and_then(Value::as_array) {
-                    for mv in moves {
-                        let before_owner = mv
-                            .get("before_owner_subject_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let qty = mv
-                            .get("quantity")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(1)
-                            .max(1);
-                        let is_init_item = before_owner == init_subj;
-                        if is_init_item {
-                            side_a_item_count += 1;
-                        } else {
-                            side_b_item_count += 1;
-                        }
-
-                        let appraised = mv
-                            .get("appraised_value")
-                            .and_then(Value::as_i64)
-                            .filter(|&v| v > 0);
-                        let unit_fmv = if let Some(av) = appraised {
-                            Some(av)
-                        } else if let (Some(tpl_s), Some(cur)) = (
-                            mv.get("template_id").and_then(Value::as_str),
-                            eval_currency.as_ref(),
-                        ) && let Ok(tpl) = TemplateId::new(tpl_s)
-                        {
-                            let bucket = mv
-                                .get("valuation_bucket")
-                                .and_then(Value::as_str)
-                                .unwrap_or("default");
-                            match self.get_baseline(&realm_id, &tpl, bucket, cur).await? {
-                                Some(b) => match b.active_fmv(occurred_at) {
-                                    (Some(v), ConfidenceLevel::High) => Some(v),
-                                    _ => None,
-                                },
-                                None => None,
-                            }
-                        } else {
-                            None
-                        };
-
-                        if let Some(ufmv) = unit_fmv {
-                            let val = ufmv.saturating_mul(qty);
-                            if is_init_item {
-                                side_a_items_fmv = side_a_items_fmv.saturating_add(val);
-                            } else {
-                                side_b_items_fmv = side_b_items_fmv.saturating_add(val);
-                            }
-                        } else {
-                            all_items_high_confidence = false;
-                        }
-                    }
-                } else {
-                    side_a_item_count = state_after
-                        .get("initiator_items")
-                        .and_then(Value::as_array)
-                        .map_or(0, Vec::len);
-                    side_b_item_count = state_after
-                        .get("counterparty_items")
-                        .and_then(Value::as_array)
-                        .map_or(0, Vec::len);
-                    if side_a_item_count > 0 || side_b_item_count > 0 {
-                        all_items_high_confidence = false;
-                    }
-                }
-
-                let eval = evaluate_p2p_transfer(
-                    &self.config,
-                    side_a_currency,
-                    side_b_currency,
-                    side_a_item_count,
-                    side_b_item_count,
-                    all_items_high_confidence,
-                    side_a_items_fmv,
-                    side_b_items_fmv,
-                    &ctx_tags,
-                );
-                if let Some(sev) = eval.severity {
-                    let flag = self
-                        .persist_flag(
-                            &realm_id,
-                            "p2p_trade",
-                            &aggregate_id,
-                            involved.clone(),
-                            eval.score,
-                            sev,
-                            eval.rule_ids,
-                            eval.evidence,
-                            eval.action,
-                            occurred_at,
-                        )
-                        .await?;
-                    self.apply_mitigation(&realm_id, &flag, eval.action, None, now)
-                        .await?;
-                    flags_created.push(flag);
-                }
-
-                // Evaluate rolling 24h graph signals for the directional currency flow of this trade.
-                if !init_subj.is_empty() && !other_subj.is_empty() {
-                    let focus_pair = if side_a_currency > side_b_currency {
-                        Some((&init_subj, &other_subj))
-                    } else if side_b_currency > side_a_currency {
-                        Some((&other_subj, &init_subj))
-                    } else {
-                        None
+                Ok(Some(relevant)) => {
+                    let tags = match &relevant.parsed {
+                        RiskEvent::Rollback { .. } => Ok(ContextTags::default()),
+                        parsed => context_resolver(&relevant.event.realm_id, &parsed.involved()),
                     };
-                    if let Some((focus_sender, focus_receiver)) = focus_pair {
-                        let edges = self
-                            .load_recent_transfer_edges(
-                                &realm_id,
-                                occurred_at - Duration::hours(24),
-                            )
-                            .await?;
-                        let g_eval = evaluate_graph_signals(
-                            &self.config,
-                            focus_sender,
-                            focus_receiver,
-                            &edges,
-                            &ctx_tags,
-                        );
-                        if let Some(sev) = g_eval.severity {
-                            let flag = self
-                                .persist_flag(
-                                    &realm_id,
-                                    "transfer_chain",
-                                    focus_sender,
-                                    involved,
-                                    g_eval.score,
-                                    sev,
-                                    g_eval.rule_ids,
-                                    g_eval.evidence,
-                                    g_eval.action,
-                                    occurred_at,
-                                )
-                                .await?;
-                            self.apply_mitigation(&realm_id, &flag, g_eval.action, None, now)
-                                .await?;
-                            flags_created.push(flag);
+                    match tags {
+                        Ok(tags) => Work::Evaluate(relevant, tags),
+                        Err(err) => {
+                            poll.stopped_by = Some(err);
+                            break;
                         }
                     }
                 }
-            } else if event_type == EventType::CurrencyTransferred.as_str() {
-                let amount = state_after
-                    .get("amount")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                // Extract debit & credit subject IDs from postings keys `player:<realm>:<subj>:...`
-                let mut sender = String::new();
-                let mut receiver = String::new();
-                if let Some(arr) = state_after.get("postings").and_then(Value::as_array) {
-                    for leg in arr {
-                        let delta = leg.get("delta").and_then(Value::as_i64).unwrap_or(0);
-                        let key = leg
-                            .get("account_key")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        if let Some(subj) = extract_player_subject_from_key(key) {
-                            if delta < 0 && sender.is_empty() {
-                                sender = subj.to_string();
-                            } else if delta > 0 && receiver.is_empty() {
-                                receiver = subj.to_string();
-                            }
-                        }
-                    }
-                }
-                let involved: Vec<String> = [sender.clone(), receiver.clone()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let ctx_tags = context_resolver(&realm_id, &involved);
-
-                let eval =
-                    evaluate_p2p_transfer(&self.config, amount, 0, 0, 0, false, 0, 0, &ctx_tags);
-                if let Some(sev) = eval.severity {
-                    let flag = self
-                        .persist_flag(
-                            &realm_id,
-                            "p2p_trade",
-                            &aggregate_id,
-                            involved.clone(),
-                            eval.score,
-                            sev,
-                            eval.rule_ids,
-                            eval.evidence,
-                            eval.action,
-                            occurred_at,
-                        )
-                        .await?;
-                    self.apply_mitigation(&realm_id, &flag, eval.action, None, now)
-                        .await?;
-                    flags_created.push(flag);
-                }
-
-                if !sender.is_empty() && !receiver.is_empty() {
-                    let edges = self
-                        .load_recent_transfer_edges(&realm_id, occurred_at - Duration::hours(24))
-                        .await?;
-                    let g_eval =
-                        evaluate_graph_signals(&self.config, &sender, &receiver, &edges, &ctx_tags);
-                    if let Some(sev) = g_eval.severity {
-                        let flag = self
-                            .persist_flag(
-                                &realm_id,
-                                "transfer_chain",
-                                &sender,
-                                involved,
-                                g_eval.score,
-                                sev,
-                                g_eval.rule_ids,
-                                g_eval.evidence,
-                                g_eval.action,
-                                occurred_at,
-                            )
-                            .await?;
-                        self.apply_mitigation(&realm_id, &flag, g_eval.action, None, now)
-                            .await?;
-                        flags_created.push(flag);
-                    }
-                }
-            }
-        }
-
-        if let Some((ts, oid)) = last_seen {
-            let upd = self.sql(
-                "INSERT INTO {{S}}.risk_consumer_state (consumer_id, last_occurred_at, last_outbox_id, updated_at) \
-                 VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (consumer_id) DO UPDATE \
-                 SET last_occurred_at = EXCLUDED.last_occurred_at, \
-                     last_outbox_id = EXCLUDED.last_outbox_id, \
-                     updated_at = EXCLUDED.updated_at",
-            );
-            sqlx::query(&upd)
-                .bind(consumer_id)
-                .bind(ts)
-                .bind(oid)
-                .bind(now)
-                .execute(self.economy.pool())
+            };
+            match self
+                .process(&outbox_consumer, consumer_id, cursor, &work, timeouts)
                 .await
-                .map_err(map_err)?;
-        }
-
-        Ok(flags_created)
-    }
-
-    async fn load_recent_transfer_edges(
-        &self,
-        realm_id: &RealmId,
-        since: DateTime<Utc>,
-    ) -> Result<Vec<(String, String, i64)>> {
-        let mut edges = Vec::new();
-        // 1. Auction sales edges (buyer -> seller, total_price)
-        let ah_rows = sqlx::query(&self.sql(
-            "SELECT buyer_subject_id, seller_subject_id, total_price \
-             FROM {{S}}.auction_sales_history \
-             WHERE realm_id = $1 AND sold_at >= $2",
-        ))
-        .bind(realm_id.as_str())
-        .bind(since)
-        .fetch_all(self.economy.pool())
-        .await
-        .map_err(map_err)?;
-        for r in ah_rows {
-            let b: Uuid = r.try_get("buyer_subject_id").map_err(map_err)?;
-            let s: Uuid = r.try_get("seller_subject_id").map_err(map_err)?;
-            let v: i64 = r.try_get("total_price").map_err(map_err)?;
-            edges.push((b.to_string(), s.to_string(), v));
-        }
-
-        // 2. Direct currency transfer edges from economy_event_log
-        let ct_rows = sqlx::query(&self.sql(
-            "SELECT state_after FROM {{S}}.economy_event_log \
-             WHERE realm_id = $1 AND event_type = 'CurrencyTransferred' AND occurred_at >= $2",
-        ))
-        .bind(realm_id.as_str())
-        .bind(since)
-        .fetch_all(self.economy.pool())
-        .await
-        .map_err(map_err)?;
-        for r in ct_rows {
-            let after: Option<Value> = r.try_get("state_after").map_err(map_err)?;
-            if let Some(a) = after
-                && let Some(arr) = a.get("postings").and_then(Value::as_array)
             {
-                let mut src = String::new();
-                let mut dst = String::new();
-                let amt = a.get("amount").and_then(Value::as_i64).unwrap_or(0);
-                for leg in arr {
-                    let delta = leg.get("delta").and_then(Value::as_i64).unwrap_or(0);
-                    let key = leg
-                        .get("account_key")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if let Some(subj) = extract_player_subject_from_key(key) {
-                        if delta < 0 && src.is_empty() {
-                            src = subj.to_string();
-                        } else if delta > 0 && dst.is_empty() {
-                            dst = subj.to_string();
-                        }
-                    }
+                Ok(Step::Done(raised)) => {
+                    skipped = None;
+                    poll.evaluated += 1;
+                    poll.flags.extend(raised);
                 }
-                if !src.is_empty() && !dst.is_empty() && amt > 0 {
-                    edges.push((src, dst, amt));
+                Ok(Step::Overtaken(Some(position))) if position > cursor => {
+                    skipped = None;
+                    next = Some(position);
                 }
+                // Nothing left, or the consumer was set back: what was read is out of date.
+                Ok(Step::Overtaken(_)) => return Ok(poll),
+                // Events are evaluated one after the other, so a second worker could only wait.
+                // More of them would make each other slower and occupy a connection each.
+                Ok(Step::Elsewhere) => return Ok(poll),
+                Err(err) if poll.evaluated > 0 => {
+                    tracing::warn!(
+                        consumer = consumer_id, error = %err,
+                        "risk poll stopped early; the remaining events are read again"
+                    );
+                    poll.interrupted_by = Some(err);
+                    return Ok(poll);
+                }
+                Err(err) => return Err(err),
             }
         }
-
-        // 3. Committed P2P trade currency edges from economy_event_log
-        let tr_rows = sqlx::query(&self.sql(
-            "SELECT state_after FROM {{S}}.economy_event_log \
-             WHERE realm_id = $1 AND event_type = 'TradeCommitted' AND occurred_at >= $2",
-        ))
-        .bind(realm_id.as_str())
-        .bind(since)
-        .fetch_all(self.economy.pool())
-        .await
-        .map_err(map_err)?;
-        for r in tr_rows {
-            let after: Option<Value> = r.try_get("state_after").map_err(map_err)?;
-            if let Some(a) = after {
-                let init_s = a
-                    .get("initiator_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let other_s = a
-                    .get("counterparty_subject_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if !init_s.is_empty() && !other_s.is_empty() {
-                    let (init_amt, _) = sum_currency_map(a.get("initiator_currency"));
-                    let (other_amt, _) = sum_currency_map(a.get("counterparty_currency"));
-                    if init_amt > 0 {
-                        edges.push((init_s.to_string(), other_s.to_string(), init_amt));
-                    }
-                    if other_amt > 0 {
-                        edges.push((other_s.to_string(), init_s.to_string(), other_amt));
-                    }
-                }
+        let finished = self
+            .finish_batch(&outbox_consumer, skipped, poll.evaluated > 0)
+            .await;
+        match finished {
+            Err(err) if poll.evaluated > 0 || poll.stopped_by.is_some() => {
+                tracing::warn!(
+                    consumer = consumer_id, error = %err,
+                    "could not move past irrelevant events; they are read again"
+                );
+                poll.interrupted_by = Some(err);
+                Ok(poll)
             }
+            Err(err) => Err(err),
+            Ok(()) => Ok(poll),
         }
-        Ok(edges)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn append_risk_audit_event_in_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        realm_id: &RealmId,
-        actor_ref: Option<&str>,
-        source: EventSource,
-        event_type: EventType,
-        reason_code: Option<&str>,
-        state_after: Value,
-        subject_type: &str,
-        subject_id: &str,
-        involved_accounts: &[String],
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let event_id = EventId::new_v7(now);
-        let tx_id = TxId::new_v7(now);
-        let corr = trademaster_domain::CorrelationId::new_v7(now);
-        let ev_sql = self.sql(
-            "INSERT INTO {{S}}.economy_event_log \
-             (event_id, occurred_at, realm_id, tx_id, correlation_id, actor_account_id, \
-              source, event_type, reason_code, state_after) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        );
-        sqlx::query(&ev_sql)
-            .bind(event_id.as_uuid())
-            .bind(now)
-            .bind(realm_id.as_str())
-            .bind(tx_id.as_uuid())
-            .bind(corr.as_uuid())
-            .bind(actor_ref)
-            .bind(source.as_str())
-            .bind(event_type.as_str())
-            .bind(reason_code)
-            .bind(&state_after)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_err)?;
-
-        let mut refs: BTreeSet<EntityRef> = BTreeSet::new();
-        for acc in involved_accounts {
-            if !acc.is_empty() {
-                refs.insert(EntityRef::new(EntityType::Account, acc.clone()));
+    /// Reads the next events after the consumer's position.
+    async fn fetch(&self, outbox_consumer: &str, mut limit: i64) -> Result<Batch> {
+        loop {
+            let read = self
+                .economy
+                .execute_in_background(|_| async move {
+                    separate_timeout(self.fetch_once(outbox_consumer, limit).await)
+                })
+                .await?;
+            match read {
+                Ok(batch) => return Ok(batch),
+                Err(message) if limit == 1 => return Err(EconomyError::Busy { message }),
+                // Large payloads: read fewer at once.
+                Err(_) => limit = (limit / 8).max(1),
             }
         }
-        let primary = match subject_type {
-            "auction_sale" => {
-                let er = EntityRef::new(EntityType::Listing, subject_id.to_string());
-                refs.insert(er.clone());
-                er
-            }
-            "p2p_trade" => {
-                let er = EntityRef::new(EntityType::Trade, subject_id.to_string());
-                refs.insert(er.clone());
-                er
-            }
-            _ => {
-                let id = involved_accounts
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| subject_id.to_string());
-                let er = EntityRef::new(EntityType::Account, id);
-                refs.insert(er.clone());
-                er
-            }
+    }
+
+    async fn fetch_once(&self, outbox_consumer: &str, limit: i64) -> TxResult<Batch> {
+        let (mut tx, _) = self.economy.begin_tx().await?;
+        let events = self
+            .economy
+            .outbox()
+            .try_poll_undecoded_in_tx(&mut tx, outbox_consumer, limit)
+            .await?;
+        // Another worker is at work, and reading its events would only hold it up.
+        let Some(events) = events else {
+            tx.commit().await?;
+            return Ok(Batch::new());
         };
+        let ids: Vec<Uuid> = events.iter().map(|(c, _)| c.outbox_id).collect();
+        // Events seen before the consumer was migrated come with a count of -1. The watermark
+        // takes over from the skips once another server has adopted the outbox.
+        let notes: BTreeMap<Uuid, i32> = stmt::query_as(&self.sql(
+            "SELECT outbox_id, -1 FROM {{S}}.risk_consumer_skips \
+             WHERE consumer_id = $1 AND outbox_id = ANY($2) \
+             UNION ALL \
+             SELECT outbox_id, timeouts FROM {{S}}.risk_event_timeouts \
+             WHERE consumer_id = $1 AND outbox_id = ANY($2) \
+             UNION ALL \
+             SELECT e.outbox_id, -1 FROM {{S}}.risk_consumer_watermarks w \
+             JOIN {{S}}.outbox_origin o ON o.recorded_at <> w.origin_recorded_at \
+             JOIN {{S}}.outbox_events e \
+               ON (e.occurred_at, e.outbox_id) <= (w.judged_until, w.judged_until_id) \
+             WHERE w.consumer_id = $1 AND e.outbox_id = ANY($2)",
+        ))
+        .bind(outbox_consumer)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        tx.commit().await?;
+        Ok(events
+            .into_iter()
+            .map(|(cursor, event)| {
+                let timeouts = notes.get(&cursor.outbox_id).copied().unwrap_or(0);
+                if timeouts < 0 {
+                    return (cursor, Ok(None), 0);
+                }
+                let reading = event.and_then(|event| {
+                    let parsed = RiskEvent::parse(&event)?;
+                    Ok(parsed.map(|parsed| Box::new(Relevant { event, parsed })))
+                });
+                (cursor, reading.map_err(|err| err.to_string()), timeouts)
+            })
+            .collect())
+    }
 
-        let ref_sql = self.sql(
-            "INSERT INTO {{S}}.event_entity_refs (realm_id, entity_type, entity_id, occurred_at, event_id) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        );
-        let bounds_sql = self.sql(
-            "INSERT INTO {{S}}.entity_activity_bounds (realm_id, entity_type, entity_id, first_seen_at, last_seen_at) \
-             VALUES ($1, $2, $3, $4, $4) \
-             ON CONFLICT (realm_id, entity_type, entity_id) DO UPDATE \
-             SET first_seen_at = LEAST({{S}}.entity_activity_bounds.first_seen_at, EXCLUDED.first_seen_at), \
-                 last_seen_at  = GREATEST({{S}}.entity_activity_bounds.last_seen_at, EXCLUDED.last_seen_at)",
-        );
-        for er in &refs {
-            sqlx::query(&ref_sql)
-                .bind(realm_id.as_str())
-                .bind(er.entity_type.as_str())
-                .bind(&er.entity_id)
-                .bind(now)
-                .bind(event_id.as_uuid())
-                .execute(&mut **tx)
-                .await
-                .map_err(map_err)?;
-            sqlx::query(&bounds_sql)
-                .bind(realm_id.as_str())
-                .bind(er.entity_type.as_str())
-                .bind(&er.entity_id)
-                .bind(now)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_err)?;
+    /// Acknowledges trailing irrelevant events and forgets data no consumer needs.
+    async fn finish_batch(
+        &self,
+        outbox_consumer: &str,
+        skipped: Option<OutboxCursor>,
+        prune: bool,
+    ) -> Result<()> {
+        if skipped.is_none() && !prune {
+            return Ok(());
         }
-
-        // Emit webhook/outbox notification for external alerting systems.
-        let outbox_id = EventId::new_v7(now);
-        let outbox_payload = json!({
-            "event_id": event_id,
-            "tx_id": tx_id,
-            "event_type": event_type.as_str(),
-            "state_after": state_after,
-            "reason_code": reason_code,
-        });
-        let outbox_sql = self.sql(
-            "INSERT INTO {{S}}.outbox_events \
-             (outbox_id, schema_version, occurred_at, realm_id, event_type, aggregate_type, aggregate_id, payload) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        );
-        sqlx::query(&outbox_sql)
-            .bind(outbox_id.as_uuid())
-            .bind(OUTBOX_SCHEMA_VERSION)
-            .bind(now)
-            .bind(realm_id.as_str())
-            .bind(event_type.as_str())
-            .bind(primary.entity_type.as_str())
-            .bind(&primary.entity_id)
-            .bind(outbox_payload)
-            .execute(&mut **tx)
+        let skipped = skipped.as_ref();
+        let clean_up = prune && self.housekeeping_is_due();
+        self.economy
+            .execute_in_background(|_| async move {
+                let (mut tx, now) = self.economy.begin_tx().await?;
+                if let Some(cursor) = skipped {
+                    self.ack(&mut tx, outbox_consumer, cursor, now).await?;
+                }
+                if prune {
+                    edges::prune_in_tx(&self.economy, &mut tx, now).await?;
+                }
+                if clean_up {
+                    self.housekeeping_in_tx(&mut tx, now).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            })
             .await
-            .map_err(map_err)?;
+    }
 
+    fn housekeeping_is_due(&self) -> bool {
+        let mut last = self
+            .last_housekeeping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = last.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
+    async fn ack(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_consumer: &str,
+        cursor: &OutboxCursor,
+        now: DateTime<Utc>,
+    ) -> TxResult<bool> {
+        self.economy
+            .outbox()
+            .ack_in_tx(tx, outbox_consumer, cursor, now)
+            .await
+    }
+
+    /// Evaluates one event, giving up on it only when the database works and it still fails.
+    ///
+    /// Waiting for a lock or a connection says nothing about the event, so it is tried again
+    /// without end. A statement timeout may come from the event itself: after
+    /// `MAX_TIMEOUTS` of them, counted in the database across workers and restarts, the
+    /// event is evaluated without the transfer rules, and if that is too slow too it is set
+    /// aside altogether.
+    async fn process(
+        &self,
+        outbox_consumer: &str,
+        consumer_id: &str,
+        cursor: OutboxCursor,
+        work: &Work,
+        timeouts: i32,
+    ) -> Result<Step> {
+        let try_once = async |attempt: &Attempt<'_>, timed_out: bool| {
+            self.economy
+                .execute_in_background(|_| async move {
+                    separate_timeout(
+                        self.process_once(
+                            outbox_consumer,
+                            consumer_id,
+                            &cursor,
+                            work,
+                            attempt,
+                            timed_out,
+                        )
+                        .await,
+                    )
+                })
+                .await
+        };
+        let mut reason = (timeouts >= MAX_TIMEOUTS)
+            .then(|| format!("{timeouts} attempts hit the statement timeout"));
+        let mut failures = 0;
+        loop {
+            let attempt = match &reason {
+                None => Attempt::Full,
+                Some(reason) => Attempt::WithoutTransferRules(reason),
+            };
+            let err = match try_once(&attempt, timeouts > 0 || reason.is_some()).await {
+                Ok(Ok(step)) => return Ok(step),
+                Ok(Err(message)) if reason.is_none() => {
+                    let count = self.record_timeout(outbox_consumer, &cursor).await?;
+                    if count < MAX_TIMEOUTS {
+                        return Err(EconomyError::Busy { message });
+                    }
+                    reason = Some(message);
+                    continue;
+                }
+                Ok(Err(message)) => EconomyError::Busy { message },
+                Err(err) if err.is_retryable() => return Err(err),
+                Err(err) => err,
+            };
+            // Tells a failing event from a failing database.
+            let (tx, _) = self.economy.begin_read_tx().await?;
+            tx.commit().await.map_err(map_err)?;
+            failures += 1;
+            if failures >= MAX_ATTEMPTS || err.is_retryable() {
+                return try_once(&Attempt::GiveUp(&err.to_string()), true)
+                    .await?
+                    .map_err(|message| EconomyError::Busy { message });
+            }
+        }
+    }
+
+    /// Makes waiting for a lock end before the statement timeout, whatever is configured, so it
+    /// is never taken for an event that is too slow to evaluate.
+    async fn report_locks_as_such(&self, tx: &mut Transaction<'_, Postgres>) -> TxResult<()> {
+        let config = self.economy.config();
+        let (lock, statement) = (config.lock_timeout_ms, config.statement_timeout_ms);
+        if statement == 0 || (lock > 0 && lock < statement) {
+            return Ok(());
+        }
+        stmt::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{}ms", (statement / 2).max(1)))
+            .execute(&mut **tx)
+            .await?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn persist_flag(
-        &self,
-        realm_id: &RealmId,
-        subject_type: &str,
-        subject_id: &str,
-        involved_accounts: Vec<String>,
-        score: i32,
-        severity: RiskSeverity,
-        rule_ids: Vec<String>,
-        evidence_json: Value,
-        action: RiskAction,
-        created_at: DateTime<Utc>,
-    ) -> Result<RiskFlag> {
-        let flag_id = FlagId::new_v7(created_at);
-        let action_str = Some(action.as_str().to_string());
-        let mut tx = self.economy.pool().begin().await.map_err(map_err)?;
-        let sql = self.sql(
-            "INSERT INTO {{S}}.risk_flags \
-             (flag_id, realm_id, subject_type, subject_id, involved_accounts, score, severity, \
-              rule_ids, evidence_json, status, action_taken, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', $10, $11)",
-        );
-        sqlx::query(&sql)
-            .bind(flag_id.as_uuid())
-            .bind(realm_id.as_str())
-            .bind(subject_type)
-            .bind(subject_id)
-            .bind(&involved_accounts)
-            .bind(score)
-            .bind(severity.as_str())
-            .bind(&rule_ids)
-            .bind(&evidence_json)
-            .bind(action_str.as_deref())
-            .bind(created_at)
-            .execute(&mut *tx)
+    async fn record_timeout(&self, outbox_consumer: &str, cursor: &OutboxCursor) -> Result<i32> {
+        self.economy
+            .execute_in_background(|_| async move {
+                let (mut tx, now) = self.economy.begin_tx().await?;
+                let count = stmt::query_scalar(&self.sql(
+                    "INSERT INTO {{S}}.risk_event_timeouts AS t (consumer_id, outbox_id, timeouts, last_at) \
+                     VALUES ($1, $2, 1, $3) \
+                     ON CONFLICT (consumer_id, outbox_id) DO UPDATE \
+                     SET timeouts = t.timeouts + 1, last_at = EXCLUDED.last_at \
+                     RETURNING timeouts",
+                ))
+                .bind(outbox_consumer)
+                .bind(cursor.outbox_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(count)
+            })
             .await
-            .map_err(map_err)?;
+    }
 
-        self.append_risk_audit_event_in_tx(
-            &mut tx,
-            realm_id,
-            None,
-            EventSource::RiskEngine,
-            EventType::RiskFlagCreated,
-            None,
-            json!({
-                "flag_id": flag_id,
-                "subject_type": subject_type,
-                "subject_id": subject_id,
-                "involved_accounts": &involved_accounts,
-                "score": score,
-                "severity": severity,
-                "rule_ids": &rule_ids,
-                "action_taken": &action_str,
-                "evidence_json": &evidence_json,
-            }),
+    /// One transaction: acknowledgement, evaluation, flags, and mitigation, or as much of it
+    /// as `attempt` asks for.
+    ///
+    /// Most events raise nothing. Those are not worth waiting for the disk: a crash that undoes
+    /// the evaluation undoes the acknowledgement with it, and the event is read again.
+    async fn process_once(
+        &self,
+        outbox_consumer: &str,
+        consumer_id: &str,
+        cursor: &OutboxCursor,
+        work: &Work,
+        attempt: &Attempt<'_>,
+        timed_out: bool,
+    ) -> TxResult<Step> {
+        let (mut tx, now) = self.economy.begin_forgettable_tx().await?;
+        self.report_locks_as_such(&mut tx).await?;
+        // The batch was read without gaps and in order, and a consumer never moves back, so if
+        // it is not past this event yet then everything before it has been dealt with, here or
+        // by another worker.
+        let acknowledged = self
+            .economy
+            .outbox()
+            .try_ack_in_tx(&mut tx, outbox_consumer, cursor, now)
+            .await?;
+        let Some(acknowledged) = acknowledged else {
+            tx.commit().await?;
+            return Ok(Step::Elsewhere);
+        };
+        if !acknowledged {
+            let position = self
+                .economy
+                .outbox()
+                .poll_undecoded_in_tx(&mut tx, outbox_consumer, 1)
+                .await?
+                .first()
+                .map(|(next, _)| *next);
+            tx.commit().await?;
+            return Ok(Step::Overtaken(position));
+        }
+        if timed_out {
+            stmt::query(&self.sql(
+                "DELETE FROM {{S}}.risk_event_timeouts WHERE consumer_id = $1 AND outbox_id = $2",
+            ))
+            .bind(outbox_consumer)
+            .bind(cursor.outbox_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let (rules, note) = match (work, attempt) {
+            (Work::SetAside(reason), _) => (None, Some(reason.clone())),
+            (_, Attempt::GiveUp(reason)) => (None, Some((*reason).to_string())),
+            (_, Attempt::Full) => (Some(TransferRules::Apply), None),
+            (_, Attempt::WithoutTransferRules(reason)) => (
+                Some(TransferRules::Skip),
+                Some(format!("evaluated without the transfer rules: {reason}")),
+            ),
+        };
+        let flags = match (work, rules) {
+            (Work::Evaluate(relevant, tags), Some(rules)) => {
+                self.evaluate(&mut tx, consumer_id, relevant, tags, rules)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
+        if let Some(note) = note {
+            self.record_dead_letter(&mut tx, consumer_id, cursor, &note, now)
+                .await?;
+            self.economy.make_durable(&mut tx).await?;
+        } else if !flags.is_empty() {
+            self.economy.make_durable(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Step::Done(flags))
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        consumer_id: &str,
+        relevant: &Relevant,
+        tags: &ContextTags,
+        rules: TransferRules,
+    ) -> TxResult<Vec<RiskFlag>> {
+        let Relevant { event, parsed } = relevant;
+        let valuations = match parsed {
+            RiskEvent::Trade(trade) => self.value_items(tx, event, trade).await?,
+            _ => Vec::new(),
+        };
+        let (tx_id, moved) = match parsed {
+            RiskEvent::Rollback { target_tx_id } => {
+                edges::forget_in_tx(&self.economy, tx, &event.realm_id, *target_tx_id).await?;
+                return Ok(Vec::new());
+            }
+            RiskEvent::Sale(sale) => (
+                sale.tx_id,
+                vec![NewEdge {
+                    currency_id: sale.currency_id.clone(),
+                    from: sale.buyer,
+                    to: sale.seller,
+                    amount: sale.total_price,
+                    one_sided: false,
+                    auction: true,
+                }],
+            ),
+            RiskEvent::Trade(trade) => (trade.tx_id, self.net_movements(trade, &valuations)),
+            RiskEvent::Transfer(transfer) => (
+                transfer.tx_id,
+                vec![NewEdge {
+                    currency_id: transfer.currency_id.clone(),
+                    from: transfer.sender,
+                    to: transfer.receiver,
+                    amount: transfer.amount,
+                    one_sided: true,
+                    auction: false,
+                }],
+            ),
+        };
+        let involved = parsed.involved();
+        let outbox_id = event.outbox_id.as_uuid();
+        let edge_seq = if moved.is_empty() || rules == TransferRules::Skip {
+            let reversed =
+                edges::was_rolled_back_in_tx(&self.economy, tx, &event.realm_id, tx_id).await?;
+            (!reversed).then_some(0)
+        } else {
+            let source = EdgeSource {
+                outbox_id,
+                tx_id,
+                occurred_at: event.occurred_at,
+            };
+            edges::record_in_tx(&self.economy, tx, &event.realm_id, &source, &moved).await?
+        };
+        // An operator has dealt with this event by taking it back.
+        let Some(edge_seq) = edge_seq else {
+            return Ok(Vec::new());
+        };
+
+        let finding = |subject_type, subject_id: String, evaluation| Finding {
+            realm_id: &event.realm_id,
+            source_outbox_id: outbox_id,
+            occurred_at: event.occurred_at,
+            merge_key: None,
             subject_type,
             subject_id,
-            &involved_accounts,
-            created_at,
-        )
-        .await?;
-
-        tx.commit().await.map_err(map_err)?;
-
-        Ok(RiskFlag {
-            flag_id,
-            realm_id: realm_id.clone(),
-            subject_type: subject_type.to_string(),
-            subject_id: subject_id.to_string(),
-            involved_accounts,
-            score,
-            severity,
-            rule_ids,
-            evidence_json,
-            status: RiskFlagStatus::Open,
-            action_taken: action_str,
-            created_at,
-            resolved_at: None,
-            resolved_by: None,
-        })
-    }
-
-    async fn apply_mitigation(
-        &self,
-        realm_id: &RealmId,
-        flag: &RiskFlag,
-        action: RiskAction,
-        listing_id_str: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let risk_op = OperatorId::new("risk_engine")?;
-        let ctx = AdminContext::new(
-            risk_op,
-            format!(
-                "risk flag {} ({:?}, score={})",
-                flag.flag_id, flag.rule_ids, flag.score
-            ),
-        )?;
-
-        if (action == RiskAction::PayoutHold || action == RiskAction::AccountQuarantine)
-            && let Some(lid_str) = listing_id_str
-            && let Ok(lid) = lid_str.parse::<ListingId>()
-        {
-            let hold_until = now + Duration::hours(self.config.delayed_payout_hold_hours);
-            let _ = self
-                .economy
-                .admin()
-                .set_auction_payout_hold(&ctx, realm_id, lid, hold_until)
-                .await;
-        }
-
-        if action == RiskAction::AccountQuarantine {
-            // Resolve opaque subject IDs to external_account_id and quarantine active accounts.
-            for subj_str in &flag.involved_accounts {
-                if let Ok(uid) = Uuid::parse_str(subj_str) {
-                    let ext: Option<Option<String>> = sqlx::query_scalar(&self.sql(
-                        "SELECT external_account_id FROM {{S}}.subject_identities \
-                         WHERE realm_id = $1 AND subject_id = $2",
-                    ))
-                    .bind(realm_id.as_str())
-                    .bind(uid)
-                    .fetch_optional(self.economy.pool())
-                    .await
-                    .map_err(map_err)?;
-                    if let Some(Some(acc_str)) = ext
-                        && let Ok(acc_id) = AccountId::new(acc_str)
-                    {
-                        let _ = self
-                            .economy
-                            .admin()
-                            .set_account_quarantine(&ctx, realm_id, &acc_id, true)
-                            .await;
-                    }
+            involved: involved.clone(),
+            accountable: involved.clone(),
+            amount: 0,
+            total: 0,
+            evaluation,
+            listing_id: None,
+        };
+        let gift = |evaluation: RiskEvaluation| {
+            let giver = match evaluation
+                .evidence
+                .get("giving_side")
+                .and_then(Value::as_str)
+            {
+                Some("b") => 1,
+                _ => 0,
+            };
+            let (giver, receiver) = (involved[giver].clone(), &involved[1 - giver]);
+            let mut finding = finding("p2p_trade", event.aggregate_id.clone(), evaluation);
+            let currency = finding.evaluation.evidence.get("currency_id");
+            finding.merge_key = Some(json!(["gift", currency, giver, receiver]).to_string());
+            finding.accountable = vec![giver];
+            let evidence = &finding.evaluation.evidence;
+            let amount = |field: &str| match evidence.get(field) {
+                Some(Value::String(text)) => text.parse().ok(),
+                Some(value) => value.as_i64(),
+                None => None,
+            };
+            finding.amount = amount("pure_currency_amount")
+                .max(amount("net_fmv_delta"))
+                .unwrap_or(0);
+            finding.total = finding.amount.into();
+            finding
+        };
+        let mut findings = vec![match parsed {
+            RiskEvent::Sale(sale) => Finding {
+                listing_id: Some(sale.listing_id),
+                // Sellers do not choose who overpays them; the payout hold is for them.
+                accountable: vec![sale.buyer.to_string()],
+                ..finding(
+                    "auction_sale",
+                    event.aggregate_id.clone(),
+                    self.evaluate_sale(tx, event, sale, tags).await?,
+                )
+            },
+            RiskEvent::Trade(trade) => gift(evaluate_p2p_trade(
+                &self.config,
+                &trade.initiator_gives,
+                &trade.counterparty_gives,
+                &valuations,
+                tags,
+            )),
+            RiskEvent::Transfer(transfer) => gift(self.evaluate_transfer(transfer, tags)),
+            RiskEvent::Rollback { .. } => return Ok(Vec::new()),
+        }];
+        let chain = match rules {
+            TransferRules::Apply => {
+                self.evaluate_graph(tx, event, &moved, edge_seq, tags)
+                    .await?
+            }
+            TransferRules::Skip => None,
+        };
+        if let Some(chain) = chain {
+            let mut finding = finding("transfer_chain", chain.sender.clone(), chain.evaluation);
+            for account in &chain.members {
+                if !finding.involved.contains(account) {
+                    finding.involved.push(account.clone());
                 }
             }
+            finding.accountable = chain.accountable;
+            finding.amount = chain.amount;
+            finding.total = chain.total;
+            finding.merge_key = Some(chain.merge_key);
+            findings.push(finding);
         }
 
-        Ok(())
+        let mut flags = Vec::new();
+        for finding in findings {
+            if let Some(severity) = finding.evaluation.severity {
+                flags.extend(self.raise_flag(tx, consumer_id, finding, severity).await?);
+            }
+        }
+        Ok(flags)
     }
 
-    /// Lists risk flags for a realm, optionally filtered by status.
-    pub async fn list_flags(
+    async fn evaluate_sale(
         &self,
-        realm_id: &RealmId,
-        status: Option<RiskFlagStatus>,
-        limit: i64,
-    ) -> Result<Vec<RiskFlag>> {
-        let cap = limit.clamp(1, 500);
-        let rows = sqlx::query(&self.sql(
-            "SELECT flag_id, realm_id, subject_type, subject_id, involved_accounts, score, \
-                    severity, rule_ids, evidence_json, status, action_taken, created_at, \
-                    resolved_at, resolved_by \
-             FROM {{S}}.risk_flags \
-             WHERE realm_id = $1 AND ($2::TEXT IS NULL OR status = $2) \
-             ORDER BY created_at DESC, flag_id DESC \
-             LIMIT $3",
+        tx: &mut Transaction<'_, Postgres>,
+        event: &OutboxEvent,
+        sale: &Sale,
+        tags: &ContextTags,
+    ) -> TxResult<RiskEvaluation> {
+        let baseline = baselines::load_in_tx(
+            &self.economy,
+            tx,
+            &event.realm_id,
+            &[(&sale.template_id, sale.valuation_bucket.as_str())],
+            Some(&sale.currency_id),
+            event.occurred_at,
+        )
+        .await?;
+        Ok(evaluate_auction_sale(
+            &self.config,
+            &AuctionSaleSignal {
+                unit_price: sale.unit_price,
+                min_active_market_price: sale.min_active_market_price,
+                cheaper_active_count: sale.cheaper_active_count,
+                sale_age_secs: sale.age_secs,
+                baseline: baseline.first(),
+                appraised_value: sale.appraised_value,
+                now: event.occurred_at,
+                context: tags,
+            },
         ))
-        .bind(realm_id.as_str())
-        .bind(status.map(RiskFlagStatus::as_str))
-        .bind(cap)
-        .fetch_all(self.economy.pool())
-        .await
-        .map_err(map_err)?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(decode_risk_flag(&r)?);
-        }
-        Ok(out)
     }
 
-    /// Resolves/triages a risk flag (`Investigating`, `Dismissed`, `Confirmed`) with GM attribution.
-    pub async fn resolve_flag(
+    fn evaluate_transfer(&self, transfer: &Transfer, tags: &ContextTags) -> RiskEvaluation {
+        let given = P2pSide {
+            currency: BTreeMap::from([(transfer.currency_id.clone(), transfer.amount)]),
+            item_count: 0,
+        };
+        evaluate_p2p_trade(&self.config, &given, &P2pSide::default(), &[], tags)
+    }
+
+    /// Values a trade's items in every currency in which all of them have a reliable price.
+    async fn value_items(
         &self,
-        ctx: &AdminContext,
-        realm_id: &RealmId,
-        flag_id: FlagId,
-        new_status: RiskFlagStatus,
-    ) -> Result<RiskFlag> {
-        let now = self.now().await?;
-        let mut tx = self.economy.pool().begin().await.map_err(map_err)?;
-        let upd = self.sql(
-            "UPDATE {{S}}.risk_flags \
-             SET status = $3, resolved_at = $4, resolved_by = $5 \
-             WHERE realm_id = $1 AND flag_id = $2 \
-             RETURNING flag_id, realm_id, subject_type, subject_id, involved_accounts, score, \
-                       severity, rule_ids, evidence_json, status, action_taken, created_at, \
-                       resolved_at, resolved_by",
-        );
-        let row = sqlx::query(&upd)
-            .bind(realm_id.as_str())
-            .bind(flag_id.as_uuid())
-            .bind(new_status.as_str())
-            .bind(now)
-            .bind(ctx.operator_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_err)?
-            .ok_or_else(|| EconomyError::NotFound {
-                entity_type: "risk_flag".to_string(),
-                entity_id: flag_id.to_string(),
-            })?;
-
-        let flag = decode_risk_flag(&row)?;
-
-        // Record audited GM triage event into economy_event_log, event_entity_refs, activity bounds & outbox.
-        self.append_risk_audit_event_in_tx(
-            &mut tx,
-            realm_id,
-            Some(ctx.operator_id.as_str()),
-            EventSource::GmCli,
-            EventType::RiskFlagResolved,
-            Some(&ctx.reason),
-            json!({
-                "flag_id": flag_id,
-                "status": new_status,
-                "resolved_by": ctx.operator_id.as_str(),
-                "subject_type": &flag.subject_type,
-                "subject_id": &flag.subject_id,
-                "involved_accounts": &flag.involved_accounts,
-            }),
-            &flag.subject_type,
-            &flag.subject_id,
-            &flag.involved_accounts,
-            now,
-        )
-        .await?;
-
-        tx.commit().await.map_err(map_err)?;
-        Ok(flag)
-    }
-}
-
-fn sum_currency_map(val: Option<&Value>) -> (i64, Option<String>) {
-    let mut total = 0i64;
-    let mut first_cur = None;
-    if let Some(obj) = val.and_then(Value::as_object) {
-        for (k, v) in obj {
-            let amt = v.as_i64().unwrap_or(0);
-            if amt > 0 {
-                if first_cur.is_none() {
-                    first_cur = Some(k.clone());
+        tx: &mut Transaction<'_, Postgres>,
+        event: &OutboxEvent,
+        trade: &Trade,
+    ) -> TxResult<Vec<ItemValuation>> {
+        let Some(items) = trade.items.as_ref().filter(|items| !items.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let unappraised: Vec<(&TemplateId, &str)> = items
+            .iter()
+            .filter(|i| i.appraised_value.is_none())
+            .map(|i| (&i.template_id, i.valuation_bucket.as_str()))
+            .collect();
+        let mut prices: BTreeMap<CurrencyId, BTreeMap<(TemplateId, String), i64>> = BTreeMap::new();
+        if !unappraised.is_empty() {
+            let known = baselines::load_in_tx(
+                &self.economy,
+                tx,
+                &event.realm_id,
+                &unappraised,
+                None,
+                event.occurred_at,
+            )
+            .await?;
+            for baseline in known {
+                if let (Some(price), ConfidenceLevel::High) = baseline.active_fmv(event.occurred_at)
+                {
+                    prices
+                        .entry(baseline.currency_id)
+                        .or_default()
+                        .insert((baseline.template_id, baseline.valuation_bucket), price);
                 }
-                total = total.saturating_add(amt);
             }
         }
+        // Appraisals carry no currency. They are taken to be in the one the prices of other
+        // items suggest, or else in the one that carries most of the trade: any other could be
+        // a token added to change how the items are read.
+        let mut currencies: BTreeSet<Option<CurrencyId>> =
+            prices.keys().cloned().map(Some).collect();
+        if unappraised.is_empty() {
+            let weight = |(c, amount): &(&CurrencyId, &i64)| {
+                **amount as f64 / self.config.thresholds(Some(c)).value_asymmetry as f64
+            };
+            let main = trade
+                .initiator_gives
+                .currency
+                .iter()
+                .chain(&trade.counterparty_gives.currency)
+                .filter(|(_, amount)| **amount > 0)
+                .max_by(|x, y| weight(x).total_cmp(&weight(y)));
+            currencies.insert(main.map(|(c, _)| c.clone()));
+        }
+        Ok(currencies
+            .into_iter()
+            .filter_map(|currency_id| {
+                let prices = currency_id.as_ref().and_then(|c| prices.get(c));
+                let (mut side_a, mut side_b) = (0i64, 0i64);
+                for item in items {
+                    let unit = item.appraised_value.or_else(|| {
+                        let key = (item.template_id.clone(), item.valuation_bucket.clone());
+                        prices.and_then(|p| p.get(&key)).copied()
+                    })?;
+                    let side = if item.from_initiator {
+                        &mut side_a
+                    } else {
+                        &mut side_b
+                    };
+                    *side = side.saturating_add(unit.saturating_mul(item.quantity));
+                }
+                Some(ItemValuation {
+                    currency_id,
+                    side_a,
+                    side_b,
+                })
+            })
+            .collect())
     }
-    (total, first_cur)
+
+    /// Money each side ends up having given, per currency.
+    fn net_movements(&self, trade: &Trade, valuations: &[ItemValuation]) -> Vec<NewEdge> {
+        let (a, b) = (&trade.initiator_gives, &trade.counterparty_gives);
+        if trade.initiator == trade.counterparty {
+            return Vec::new();
+        }
+        let giver = one_sided_giver(&self.config, a, b, valuations);
+        let edges = |side: &P2pSide, other: &P2pSide, from, to, who| -> Vec<NewEdge> {
+            side.net_of(other)
+                .map(|(currency, amount)| NewEdge {
+                    currency_id: currency.clone(),
+                    from,
+                    to,
+                    amount,
+                    one_sided: giver == Some(who),
+                    auction: false,
+                })
+                .collect()
+        };
+        let mut moved = edges(a, b, trade.initiator, trade.counterparty, Giver::SideA);
+        moved.extend(edges(
+            b,
+            a,
+            trade.counterparty,
+            trade.initiator,
+            Giver::SideB,
+        ));
+        moved
+    }
+
+    /// Evaluates the event's recorded movements one currency at a time. Returns the
+    /// most suspicious result with its sender; the others are kept as evidence.
+    async fn evaluate_graph(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: &OutboxEvent,
+        moved: &[NewEdge],
+        edge_seq: i64,
+        tags: &ContextTags,
+    ) -> TxResult<Option<Chain>> {
+        let mut suspicious = Vec::new();
+        for edge in moved {
+            let signals = edges::signals_in_tx(
+                &self.economy,
+                tx,
+                &self.config,
+                &event.realm_id,
+                edge,
+                event.occurred_at,
+                edge_seq,
+            )
+            .await?;
+            let evaluation =
+                evaluate_graph_signals(&self.config, &edge.currency_id, &signals, tags);
+            if evaluation.severity.is_some() {
+                suspicious.push(Chain::new(edge, &signals, evaluation));
+            }
+        }
+        suspicious.sort_by_key(|c| std::cmp::Reverse(c.evaluation.score));
+        let mut suspicious = suspicious.into_iter();
+        let Some(mut worst) = suspicious.next() else {
+            return Ok(None);
+        };
+        let others: Vec<Value> = suspicious
+            .map(|c| {
+                json!({
+                    "sender": c.sender,
+                    "score": c.evaluation.score,
+                    "rule_ids": c.evaluation.rule_ids,
+                    "evidence": c.evaluation.evidence,
+                })
+            })
+            .collect();
+        if let (false, Some(evidence)) =
+            (others.is_empty(), worst.evaluation.evidence.as_object_mut())
+        {
+            evidence.insert("other_currencies".to_string(), Value::Array(others));
+        }
+        Ok(Some(worst))
+    }
 }
 
-fn extract_player_subject_from_key(account_key: &str) -> Option<&str> {
-    let mut parts = account_key.split(':');
-    if parts.next()? != "player" {
-        return None;
-    }
-    let _realm = parts.next()?;
-    parts.next()
+/// A suspicious result of the transfer rules.
+struct Chain {
+    sender: String,
+    /// Everyone in a loop.
+    members: Vec<String>,
+    /// Who gave money away. Receiving it cannot be helped, and buying with it is no offence.
+    accountable: Vec<String>,
+    amount: i64,
+    /// What the rule added up.
+    total: i128,
+    /// A loop is the same matter whichever of its members pays, a fan-out whoever is paid.
+    merge_key: String,
+    evaluation: RiskEvaluation,
 }
 
-fn decode_risk_flag(r: &sqlx::postgres::PgRow) -> Result<RiskFlag> {
-    Ok(RiskFlag {
-        flag_id: FlagId::from_uuid(r.try_get("flag_id").map_err(map_err)?),
-        realm_id: RealmId::new(r.try_get::<String, _>("realm_id").map_err(map_err)?)?,
-        subject_type: r.try_get("subject_type").map_err(map_err)?,
-        subject_id: r.try_get("subject_id").map_err(map_err)?,
-        involved_accounts: r.try_get("involved_accounts").map_err(map_err)?,
-        score: r.try_get("score").map_err(map_err)?,
-        severity: RiskSeverity::from_str(&r.try_get::<String, _>("severity").map_err(map_err)?)?,
-        rule_ids: r.try_get("rule_ids").map_err(map_err)?,
-        evidence_json: r.try_get("evidence_json").map_err(map_err)?,
-        status: RiskFlagStatus::from_str(&r.try_get::<String, _>("status").map_err(map_err)?)?,
-        action_taken: r.try_get("action_taken").map_err(map_err)?,
-        created_at: r.try_get("created_at").map_err(map_err)?,
-        resolved_at: r.try_get("resolved_at").map_err(map_err)?,
-        resolved_by: r.try_get("resolved_by").map_err(map_err)?,
-    })
+impl Chain {
+    fn new(edge: &NewEdge, signals: &GraphSignals, evaluation: RiskEvaluation) -> Self {
+        let (sender, currency) = (edge.from.to_string(), &edge.currency_id);
+        let only_fan_out = evaluation.rule_ids.iter().all(|r| r == "MULE_FAN_OUT");
+        let mut members = Vec::new();
+        let (key, accountable, total) = if let Some(cycle) = &signals.wash_cycle {
+            members.extend(cycle.path.iter().skip(1).cloned());
+            members.sort_unstable();
+            let accountable = cycle.accountable().into_iter().map(String::from).collect();
+            let key = json!(["loop", currency, &members]);
+            (key, accountable, edge.amount.into())
+        } else if only_fan_out {
+            let key = json!(["fan_out", currency, &sender]);
+            (key, vec![sender.clone()], signals.given_total)
+        } else {
+            (
+                json!(["pair", currency, &sender, edge.to]),
+                vec![sender.clone()],
+                signals.pair_sent - signals.pair_returned,
+            )
+        };
+        Self {
+            sender,
+            members,
+            accountable,
+            amount: edge.amount,
+            total,
+            merge_key: key.to_string(),
+            evaluation,
+        }
+    }
+}
+
+/// Name under which a risk consumer keeps its position in the outbox.
+fn outbox_consumer_id(consumer_id: &str) -> Result<String> {
+    const PREFIX: &str = "risk:";
+    let longest = MAX_CONSUMER_ID_LEN - PREFIX.len();
+    if consumer_id.trim().is_empty() || consumer_id.len() > longest || consumer_id.contains('\0') {
+        return Err(EconomyError::InvalidInput {
+            field: "consumer_id".to_string(),
+            reason: format!("must be 1..={longest} bytes without NUL"),
+        });
+    }
+    Ok(format!("{PREFIX}{consumer_id}"))
+}
+
+/// Takes a statement timeout out of the errors, because it may be the event's own fault.
+fn separate_timeout<T>(result: TxResult<T>) -> TxResult<std::result::Result<T, String>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(TxFailure::StatementTimeout(message)) => Ok(Err(message)),
+        Err(err) => Err(err),
+    }
 }

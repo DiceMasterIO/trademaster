@@ -1,0 +1,99 @@
+Every online game has a moment like this one. Two players, one sword, and a deal. <break time="1.2s" />
+
+It looks simple. Take the sword from her, give it to him, move the gold the other way. <break time="1.2s" />
+
+But thousands of people are doing it at once. Servers crash. Connections drop. And some players are trying to cheat. <break time="1.2s" />
+
+This is TradeMaster. It is the trading and economy backend for online games. You add it to your game server, and it takes care of who owns what. <break time="1.2s" />
+
+First, let's see what it does. Then we'll try to break it. <break time="2.5s" />
+
+Before we start, here is what you are looking at. <break time="1.2s" />
+
+Each island town is a game server. Each lamp is a simulated player. <break time="1.2s" />
+
+And each light that crosses the water is a real call to TradeMaster, from a real run. None of it is faked. <break time="1.2s" />
+
+The vault in the middle is Postgres, an ordinary database. That is where the truth lives. <break time="1.2s" />
+
+Keep an eye on the bar at the bottom. It counts every coin and every sword straight from the database, all the way through. Two numbers matter most: gold missing, and swords duplicated. <break time="2.5s" />
+
+Meet Mira. She is a blacksmith. <break time="1.2s" />
+
+She clears a wolf den, and iron ore drops into her backpack. In the game, that is loot. For the studio, it is one call. <break time="1.2s" />
+
+Stacks can be split, and put back together. <break time="1.2s" />
+
+Then she goes to the forge. Ore goes in, a small fee is paid, her hammer is needed but not used up, and a sword comes out. <break time="1.2s" />
+
+All of that happens together, or not at all. There is no moment where the ore is gone and the sword is missing. <break time="1.2s" />
+
+She calls it Greywake. Remember this sword. We are going to follow it for the rest of the film. <break time="2.5s" />
+
+Tobin is a traveller, and he wants that sword. <break time="1.2s" />
+
+They open a trade. Mira puts in Greywake. Tobin offers four hundred gold. Mira is happy, and confirms. <break time="1.2s" />
+
+Now watch the oldest trick in the book. Just before the end, Tobin lowers his offer to forty. <break time="1.2s" />
+
+Mira's confirmation is gone at once. Every change to a deal clears both confirmations. <break time="1.2s" />
+
+Tobin tries to push the old deal through anyway. TradeMaster says no, and tells the game exactly why. <break time="1.2s" />
+
+So he puts the four hundred back. Both say yes, and sword and gold change hands in the same instant. <break time="2.5s" />
+
+Tobin doesn't keep it for long. He takes it to the auction house. <break time="1.2s" />
+
+While it is listed, nobody can trade it away behind the buyer's back. It is locked. <break time="1.2s" />
+
+Isolde, a knight, searches for a longsword, finds it, and bids four hundred and twenty. <break time="1.2s" />
+
+Mira wants her sword back, and bids four fifty. Isolde gets her gold back in the same step as the new bid. She never has to ask for it. <break time="1.2s" />
+
+Seconds before the end, Isolde bids five hundred. The auction gets a little longer, so nobody wins just by having the fastest finger. <break time="1.2s" />
+
+Sold. Tobin gets his money, the tax leaves the game, and his deposit comes back. <break time="1.2s" />
+
+And if you don't like waiting, there is a buy it now price as well. <break time="2.5s" />
+
+Players hold different kinds of money. Gold they earned, money they paid for, and rewards from an event that will soon run out. <break time="1.2s" />
+
+When Isolde pays for something, the money that expires soonest is spent first. <break time="1.2s" />
+
+Some items belong to whoever wears them. Once she puts on this ring, it cannot be sold. <break time="1.2s" />
+
+Items can carry anything your game needs, like an engraving, or be locked while they are being repaired. <break time="2.5s" />
+
+Now let's step behind the counter, to the people who run the game. <break time="1.2s" />
+
+Every item remembers its whole life. Here is Greywake: forged by Mira, sold to Tobin, won by Isolde. <break time="1.2s" />
+
+If a balance bug shows up at three in the morning, you can freeze one kind of item, or pause all trading, while everything else keeps running. <break time="1.2s" />
+
+If a payment is reversed by the bank, the gems it paid for are taken back. <break time="1.2s" />
+
+If a player asks to be forgotten, their name is removed, and the books still add up. <break time="1.2s" />
+
+And everything that happens is also an event your other systems can read, for quests, mail, or statistics. <break time="1.2s" />
+
+You can do all of this from Rust, from Node, or from Python. <break time="2.5s" />
+
+So that is a good day. This is a bad one. <break time="1.2s" />
+
+A thief gets into Isolde's account. She has Greywake, and two friends, Crow and Jackdaw. <break time="1.2s" />
+
+From two different servers, at the same moment, she gives the same sword to both of them. <break time="1.2s" />
+
+First, the way most of us have written it once. Look whether she has the sword. She does. Then hand it over. <break time="1.2s" />
+
+But both servers looked before either of them wrote. So both said yes, and now there are two swords. <break time="1.2s" />
+
+We ran that two thousand times. Almost every sword became two. <break time="1.2s" />
+
+That code passes every test you do with one player. It fails on launch day. <break time="1.2s" />
+
+Now the same attack on TradeMaster. <break time="1.2s" />
+
+The first request locks the sword. The second has to wait, looks again, and finds that it is no longer hers to give. <break time="1.2s" />
+
+Two thousand swords. Four thousand attempts. Each sword was delivered exactly once.

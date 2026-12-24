@@ -1,9 +1,13 @@
 //! Anti-scam revision-locked P2P trade session state machine.
 
+use crate::clock::{checked_deadline, saturating_deadline};
 use crate::error::{EconomyError, Result};
 use crate::ids::{AccountId, CharacterId, ContainerId, CurrencyId, InstanceId, RealmId, TradeId};
-use crate::types::{CurrencyBucket, PlannedSpendLeg, checked_add_i64, checked_sub_i64};
-use chrono::{DateTime, Utc};
+use crate::types::{
+    CurrencyBucket, PlannedSpendLeg, SettlementTimes, SpendPriority, account_key_with_expiry,
+    checked_add_i64, checked_sub_i64, spend_order,
+};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,6 +15,27 @@ use std::str::FromStr;
 
 /// Default maximum simultaneous open P2P trades per character.
 pub const DEFAULT_MAX_OPEN_TRADES_PER_CHARACTER: i64 = 1;
+
+/// Default maximum lifetime of a P2P trade session, in seconds (24 hours).
+pub const DEFAULT_MAX_TRADE_TTL_SECS: i64 = 86_400;
+
+/// Validates a requested trade lifetime against `max_ttl` and returns the resulting deadline.
+pub fn trade_deadline(
+    now: DateTime<Utc>,
+    ttl: Duration,
+    max_ttl: Duration,
+) -> Result<DateTime<Utc>> {
+    if ttl > max_ttl {
+        return Err(EconomyError::InvalidInput {
+            field: "ttl".to_string(),
+            reason: format!(
+                "trade ttl exceeds the maximum of {} seconds",
+                max_ttl.num_seconds()
+            ),
+        });
+    }
+    checked_deadline(now, ttl, "ttl")
+}
 
 /// Exact originating bucket provenance for escrowed currency on a trade side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +48,39 @@ pub struct EscrowCurrencyLeg {
     pub expires_at: Option<DateTime<Utc>>,
     /// Strictly positive escrowed minor-unit amount from this leg.
     pub amount: i64,
+}
+
+impl EscrowCurrencyLeg {
+    /// Extends the life of this money by `held`, a time during which the engine kept its owner
+    /// from getting it back. It then belongs to the bucket with the later expiry, and
+    /// `source_account_key` names that one. Returns the previous key if anything changed.
+    pub fn stop_clock(&mut self, held: Duration) -> Option<String> {
+        // Account keys carry milliseconds.
+        let extended = saturating_deadline(self.expires_at?, held).trunc_subsecs(3);
+        let key = account_key_with_expiry(&self.source_account_key, extended);
+        if key == self.source_account_key {
+            return None;
+        }
+        self.expires_at = Some(extended);
+        Some(std::mem::replace(&mut self.source_account_key, key))
+    }
+}
+
+/// Joins legs that name the same account. Extending two expiries that are less than a
+/// millisecond apart can make their buckets one and the same.
+pub fn merge_escrow_legs(legs: &mut Vec<EscrowCurrencyLeg>) {
+    let mut merged: Vec<EscrowCurrencyLeg> = Vec::with_capacity(legs.len());
+    for leg in legs.drain(..) {
+        match merged
+            .iter_mut()
+            .find(|m| m.source_account_key == leg.source_account_key)
+        {
+            // Together the legs are one bid or deposit, whose amount fits.
+            Some(m) => m.amount = m.amount.saturating_add(leg.amount),
+            None => merged.push(leg),
+        }
+    }
+    *legs = merged;
 }
 
 /// Lifecycle state of a P2P trade session.
@@ -91,6 +149,10 @@ pub struct TradeSide {
     pub currency_offers: BTreeMap<CurrencyId, i64>,
     /// Exact originating bucket legs funding `currency_offers` (prevents promo/paid laundering).
     pub escrow_legs: BTreeMap<CurrencyId, Vec<EscrowCurrencyLeg>>,
+    /// Whether this participant has taken part: always for the initiator, and from the first
+    /// offer or confirmation for the counterparty. Read it through [`Self::is_engaged`].
+    #[serde(default)]
+    pub engaged: bool,
 }
 
 impl TradeSide {
@@ -108,7 +170,19 @@ impl TradeSide {
             item_offers: BTreeSet::new(),
             currency_offers: BTreeMap::new(),
             escrow_legs: BTreeMap::new(),
+            engaged: false,
         }
+    }
+
+    /// Returns `true` once this participant counts toward their open-trade cap.
+    ///
+    /// Current offers and confirmations count as well, which covers sessions stored before the
+    /// `engaged` flag existed.
+    pub fn is_engaged(&self) -> bool {
+        self.engaged
+            || self.confirmed
+            || !self.item_offers.is_empty()
+            || !self.currency_offers.is_empty()
     }
 }
 
@@ -159,12 +233,11 @@ impl TradeSession {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Self> {
-        if initiator_account == counterparty_account
-            && initiator_character == counterparty_character
-        {
+        if initiator_account == counterparty_account {
             return Err(EconomyError::InvalidInput {
                 field: "counterparty".to_string(),
-                reason: "cannot open a P2P trade with the exact same account and character"
+                reason: "cannot open a P2P trade within one account; use transfer_item or \
+                         transfer_currency to move assets between its characters"
                     .to_string(),
             });
         }
@@ -181,11 +254,14 @@ impl TradeSession {
             status: TradeStatus::Open,
             expires_at,
             created_at: now,
-            initiator: TradeSide::new(
-                initiator_account,
-                initiator_character,
-                initiator_receive_container,
-            ),
+            initiator: TradeSide {
+                engaged: true,
+                ..TradeSide::new(
+                    initiator_account,
+                    initiator_character,
+                    initiator_receive_container,
+                )
+            },
             counterparty: TradeSide::new(
                 counterparty_account,
                 counterparty_character,
@@ -211,6 +287,41 @@ impl TradeSession {
             });
         }
         Ok(())
+    }
+
+    /// Returns `true` if this session occupies a slot of the open-trade cap of
+    /// `(account_id, character_id)` at `now`.
+    ///
+    /// A pending invitation does not count for its counterparty until they engage, so strangers
+    /// cannot block a player by opening trades with them.
+    pub fn counts_toward_cap(
+        &self,
+        account_id: &AccountId,
+        character_id: Option<&CharacterId>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let matches =
+            |s: &TradeSide| &s.account_id == account_id && s.character_id.as_ref() == character_id;
+        self.status == TradeStatus::Open
+            && self.expires_at > now
+            && (matches(&self.initiator)
+                || (matches(&self.counterparty) && self.counterparty.is_engaged()))
+    }
+
+    /// Returns the side `account_id` acts for if its next offer or confirmation is its first, in
+    /// which case the open-trade cap must be checked before applying it.
+    pub fn side_to_engage(&self, account_id: &AccountId) -> Result<Option<&TradeSide>> {
+        let is_initiator = self.side_index(account_id)?;
+        Ok((!is_initiator && !self.counterparty.is_engaged()).then_some(&self.counterparty))
+    }
+
+    /// Times that decide the expiry of exchanged currency when the trade commits at `now`.
+    pub fn settlement_times(&self, now: DateTime<Utc>) -> SettlementTimes {
+        SettlementTimes {
+            deadline: self.expires_at,
+            settled_at: now,
+            credited_at: now,
+        }
     }
 
     /// Resolves whether `account_id` is the initiator (`true`) or counterparty (`false`).
@@ -274,6 +385,7 @@ impl TradeSession {
                 reason: "item is already offered in this trade".to_string(),
             });
         }
+        side.engaged = true;
         Ok(self.bump_revision())
     }
 
@@ -327,6 +439,7 @@ impl TradeSession {
             side.currency_offers.remove(&currency_id);
         } else {
             side.currency_offers.insert(currency_id, amount);
+            side.engaged = true;
         }
         let mutation = self.bump_revision();
         Ok((prev, mutation))
@@ -354,6 +467,7 @@ impl TradeSession {
             &mut self.counterparty
         };
         side.confirmed = true;
+        side.engaged = true;
         Ok(self.initiator.confirmed && self.counterparty.confirmed)
     }
 
@@ -401,7 +515,37 @@ pub fn add_escrow_legs(
     Ok(())
 }
 
+/// Returns `refund_amount` from `existing` escrow legs in the reverse of the order in which
+/// `priority` spends buckets, whatever order the legs were stored in.
+///
+/// Lowering an offer therefore undoes the most recent part of raising it with the same priority.
+/// Fails without touching `existing` when the legs do not cover the refund.
+pub fn take_refund_legs_by_priority(
+    existing: &mut Vec<EscrowCurrencyLeg>,
+    refund_amount: i64,
+    priority: SpendPriority,
+) -> Result<Vec<EscrowCurrencyLeg>> {
+    let held: i128 = existing.iter().map(|l| i128::from(l.amount)).sum();
+    if held < i128::from(refund_amount) {
+        return Err(EconomyError::Internal {
+            message: format!(
+                "escrow leg underflow: refund of {refund_amount} exceeds escrowed {held}"
+            ),
+        });
+    }
+    existing.sort_by(|a, b| {
+        spend_order(
+            priority,
+            (a.bucket, a.expires_at, &a.source_account_key),
+            (b.bucket, b.expires_at, &b.source_account_key),
+        )
+    });
+    take_refund_legs(existing, refund_amount)
+}
+
 /// Peels `refund_amount` LIFO from `existing` escrow legs back to exact originating buckets.
+///
+/// Depends on storage order; prefer [`take_refund_legs_by_priority`].
 pub fn take_refund_legs(
     existing: &mut Vec<EscrowCurrencyLeg>,
     refund_amount: i64,

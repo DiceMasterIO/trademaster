@@ -1,0 +1,9 @@
+Before we start, here is what you are looking at. <break time="1.2s" />
+
+Each island town is a game server. Each lamp is a simulated player. <break time="1.2s" />
+
+And each light that crosses the water is a real call to TradeMaster, from a real run. None of it is faked. <break time="1.2s" />
+
+The vault in the middle is Postgres, an ordinary database. That is where the truth lives. <break time="1.2s" />
+
+Keep an eye on the bar at the bottom. It counts every coin and every sword straight from the database, all the way through. Two numbers matter most: gold missing, and swords duplicated.

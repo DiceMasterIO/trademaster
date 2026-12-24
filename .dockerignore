@@ -1,0 +1,10 @@
+# The build context needs the Rust sources only.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates
+**/target
+**/node_modules
+**/*.node
+**/__pycache__

@@ -57,7 +57,7 @@ async fn setup_e2e(
 }
 
 async fn cleanup_schema(econ: &PgEconomy, schema: &str) {
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    let _ = trademaster_pg::stmt::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await;
 }
@@ -105,7 +105,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
     };
 
     // Studio creates a game-specific sidecar table in the same Postgres database.
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "CREATE TABLE {schema}.studio_item_sockets ( \
             instance_id UUID PRIMARY KEY, \
             owner_account TEXT NOT NULL, \
@@ -311,7 +311,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
             &idem("mmo_commit_fail"),
             async move |conn, _trade, items| {
                 let iid = *items.keys().next().unwrap();
-                sqlx::query(&sql_fail)
+                trademaster_pg::stmt::query(&sql_fail)
                     .bind(iid.as_uuid())
                     .bind(&bob_name)
                     .execute(&mut *conn)
@@ -327,7 +327,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
         .unwrap_err();
     assert_eq!(hook_err.code(), "InvalidInput");
 
-    let sidecar_rows_after_abort: i64 = sqlx::query_scalar(&format!(
+    let sidecar_rows_after_abort: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COUNT(*) FROM {schema}.studio_item_sockets"
     ))
     .fetch_one(econ.pool())
@@ -351,7 +351,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
             &idem("mmo_commit_ok"),
             async move |conn, _trade, items| {
                 let iid = *items.keys().next().unwrap();
-                sqlx::query(&sql_ok)
+                trademaster_pg::stmt::query(&sql_ok)
                     .bind(iid.as_uuid())
                     .bind(&bob_name)
                     .execute(&mut *conn)
@@ -364,7 +364,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
         .unwrap();
     assert_eq!(committed.status, TradeStatus::Committed);
 
-    let sidecar_row = sqlx::query(&format!(
+    let sidecar_row = trademaster_pg::stmt::query(&format!(
         "SELECT owner_account, socket_gem, trade_count FROM {schema}.studio_item_sockets WHERE instance_id = $1"
     ))
     .bind(enchanted.instance_id.as_uuid())
@@ -418,7 +418,7 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
 
     // 5. Transactional Outbox Relay Consumer verification:
     //    schema_version == 1, causation_id present on TradeUnconfirmed, zero plaintext PII, clean publish!
-    let outbox_rows = sqlx::query(&format!(
+    let outbox_rows = trademaster_pg::stmt::query(&format!(
         "SELECT outbox_id, schema_version, event_type, aggregate_id, payload \
          FROM {schema}.outbox_events \
          WHERE published_at IS NULL \
@@ -446,13 +446,13 @@ async fn e2e_full_mmo_economy_lifecycle_sidecar_hook_and_outbox_relay() {
     }
     assert!(saw_unconfirmed_causation);
 
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.outbox_events SET published_at = NOW() WHERE published_at IS NULL"
     ))
     .execute(econ.pool())
     .await
     .unwrap();
-    let remaining_unpublished: i64 = sqlx::query_scalar(&format!(
+    let remaining_unpublished: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COUNT(*) FROM {schema}.outbox_events WHERE published_at IS NULL"
     ))
     .fetch_one(econ.pool())
@@ -848,7 +848,7 @@ async fn e2e_live_busy_town_square_20_players_concurrent_workload() {
     assert_eq!(sum_gold, 40_000, "gold conservation violated");
     assert_eq!(sum_gems, 10_000, "gems conservation violated");
 
-    let sum_ores: i64 = sqlx::query_scalar(&format!(
+    let sum_ores: i64 = trademaster_pg::stmt::query_scalar(&format!(
         "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM {schema}.item_instances WHERE realm_id = $1"
     ))
     .bind(r.as_str())
@@ -1540,7 +1540,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
 
     // 1. DB CHECK constraints must reject direct SQL corruption of quantity <= 0 or negative non-debt balance!
     assert!(
-        sqlx::query(&format!(
+        trademaster_pg::stmt::query(&format!(
             "UPDATE {schema}.item_instances SET quantity = 0 WHERE instance_id = $1"
         ))
         .bind(item2.instance_id.as_uuid())
@@ -1550,7 +1550,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
         "DB CHECK constraint must forbid quantity <= 0"
     );
     assert!(
-        sqlx::query(&format!(
+        trademaster_pg::stmt::query(&format!(
             "UPDATE {schema}.currency_accounts SET balance = -1 WHERE NOT allow_negative"
         ))
         .execute(econ.pool())
@@ -1562,7 +1562,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
     // 2. Inject 5 distinct corruptions via raw SQL to prove SQL verify_invariants detects ALL 5!
     // (a) OrphanedTradeItemLock on item2 (trade lock pointing to nonexistent trade UUID).
     let fake_trade_id = uuid::Uuid::now_v7().to_string();
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.item_instances SET lock_kind = 'trade', lock_ref = $2 WHERE instance_id = $1"
     ))
     .bind(item2.instance_id.as_uuid())
@@ -1572,7 +1572,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
     .unwrap();
 
     // (b) UnlockedTradeOfferItem on item1 (strip lock while trade_item_offers still lists it!).
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.item_instances SET lock_kind = NULL, lock_ref = NULL WHERE instance_id = $1"
     ))
     .bind(item1.instance_id.as_uuid())
@@ -1581,7 +1581,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
     .unwrap();
 
     // (c) EscrowBalanceMismatch + UnbalancedCurrencyAccounts (tamper active trade escrow balance 200 -> 150).
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "UPDATE {schema}.currency_accounts SET balance = 150 WHERE account_key LIKE 'escrow:%'"
     ))
     .execute(econ.pool())
@@ -1589,7 +1589,7 @@ async fn e2e_sql_invariant_auditor_tamper_detection_negative_verification() {
     .unwrap();
 
     // (d) OrphanedEscrowFunds (insert a stranded non-zero escrow account for a nonexistent trade).
-    sqlx::query(&format!(
+    trademaster_pg::stmt::query(&format!(
         "INSERT INTO {schema}.currency_accounts \
          (account_key, realm_id, account_id, character_id, currency_id, bucket, expires_at, balance, allow_negative, version) \
          VALUES ($1, $2, 'escrow', NULL, 'gold', 'free', NULL, 77, FALSE, 1)"

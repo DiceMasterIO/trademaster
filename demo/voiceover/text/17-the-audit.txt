@@ -1,0 +1,5 @@
+Now we stop the world. <break time="1.2s" />
+
+Every game server kept notes of what each player was told. We compare all of them with the database, coin by coin, sword by sword. <break time="1.2s" />
+
+Nothing is missing. Nothing exists twice.

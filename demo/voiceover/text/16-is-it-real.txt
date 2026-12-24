@@ -1,0 +1,9 @@
+You have been looking at two zeros for a while now. You should not trust them just because we say so. <break time="1.2s" />
+
+So let's cheat. First we try to rewrite the history of the ledger. The database refuses. <break time="1.2s" />
+
+Then we go around TradeMaster, straight into the database, and give someone a million gold. <break time="1.2s" />
+
+There. The counter jumps, and the audit points at the exact wallet. <break time="1.2s" />
+
+We take it back out, and it returns to zero.

@@ -171,6 +171,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             max_buyout_price: Some(1_500),
             metadata_contains: Some(json!({ "rarity": "epic" })),
             limit: 20,
+            after: None,
         })
         .await?;
 
@@ -216,7 +217,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         inv.violations.len()
     );
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(econ.pool())
         .await?;
     Ok(())

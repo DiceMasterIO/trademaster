@@ -1,16 +1,17 @@
 //! Bidirectional conversion helpers between Python objects and Trademaster Rust domain types.
 
-use crate::errors::{InvalidInputError, map_err};
-use chrono::{DateTime, Utc};
+use crate::errors::{argument_error, internal, invalid, map_err};
+use chrono::{DateTime, Duration, Utc};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Number, Value};
 use std::str::FromStr;
 use trademaster_domain::{
-    AccountId, AdminContext, BindingPolicy, CharacterId, ContainerId, CurrencyBucket, CurrencyId,
-    FlagId, IdempotencyKey, InstanceId, ListingId, LockKind, LockRef, MetadataPatch, OperatorId,
-    ProviderTxId, RealmId, RollbackMode, SpendPriority, TemplateId, TradeId, TxId,
+    AccountId, AdminContext, AuctionSearchFilter, BindingPolicy, CharacterId, ContainerId,
+    CurrencyBucket, CurrencyId, FlagId, IdempotencyKey, InstanceId, ListingId, LockKind, LockRef,
+    MetadataPatch, OperatorId, ProviderTxId, RealmId, RollbackMode, SpendPriority, TemplateId,
+    TradeId, TxId,
 };
 use trademaster_risk::RiskFlagStatus;
 
@@ -27,9 +28,7 @@ pub fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
             } else if let Some(f) = n.as_f64() {
                 Ok(f.into_pyobject(py)?.into_any().unbind())
             } else {
-                Err(InvalidInputError::new_err(format!(
-                    "unsupported JSON number: {n}"
-                )))
+                Err(internal(format!("unsupported JSON number: {n}")))
             }
         }
         Value::String(s) => Ok(PyString::new(py, s).into_any().unbind()),
@@ -50,77 +49,220 @@ pub fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     }
 }
 
-/// Converts a Python object (`dict`, `list`, `int`, `float`, `str`, `bool`, `None`) into [`serde_json::Value`].
-pub fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
-    if obj.is_none() {
-        return Ok(Value::Null);
-    }
-    // Check bool BEFORE int because Python's `bool` is a subclass of `int`.
-    if obj.is_instance_of::<PyBool>() {
-        return Ok(Value::Bool(obj.extract::<bool>()?));
-    }
-    if obj.is_instance_of::<PyInt>() {
-        if let Ok(i) = obj.extract::<i64>() {
-            return Ok(Value::Number(Number::from(i)));
+/// Deepest container nesting accepted in a JSON value such as item metadata.
+const MAX_DEPTH: usize = 64;
+/// Requests and tokens wrap metadata of up to [`MAX_DEPTH`] in a few levels of their own.
+const MAX_REQUEST_DEPTH: usize = MAX_DEPTH + 8;
+/// Bounds the expansion of containers referenced many times over.
+const MAX_NODES: usize = 1_000_000;
+
+/// Converts a Python object (`dict`, `list`, `int`, `float`, `str`, `bool`, `None`) into
+/// [`serde_json::Value`] without altering it: anything JSON cannot hold exactly is rejected.
+///
+/// `field` names the argument in the error. Cycles end at the depth limit.
+pub fn py_to_json(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<Value> {
+    Converter::new(field, MAX_DEPTH).convert(obj, 0)
+}
+
+struct Converter<'a> {
+    field: &'a str,
+    max_depth: usize,
+    nodes: usize,
+}
+
+impl<'a> Converter<'a> {
+    fn new(field: &'a str, max_depth: usize) -> Self {
+        Self {
+            field,
+            max_depth,
+            nodes: 0,
         }
-        if let Ok(u) = obj.extract::<u64>() {
-            return Ok(Value::Number(Number::from(u)));
+    }
+
+    fn reject(&self, reason: impl Into<String>) -> PyErr {
+        invalid(self.field, reason)
+    }
+
+    fn string(&self, value: &Bound<'_, PyString>) -> PyResult<String> {
+        value
+            .extract::<String>()
+            .map_err(|_| self.reject("strings must be valid Unicode (no lone surrogates)"))
+    }
+
+    fn convert(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(self.reject(format!("more than {MAX_NODES} values")));
         }
-        return Err(InvalidInputError::new_err(
-            "integer out of 64-bit JSON range",
-        ));
-    }
-    if obj.is_instance_of::<PyFloat>() {
-        let f = obj.extract::<f64>()?;
-        return Number::from_f64(f)
-            .map(Value::Number)
-            .ok_or_else(|| InvalidInputError::new_err("NaN/Infinity floats are not valid JSON"));
-    }
-    if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Value::String(s.extract::<String>()?));
-    }
-    if let Ok(list) = obj.cast::<PyList>() {
-        let mut out = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            out.push(py_to_json(&item)?);
+        if obj.is_none() {
+            return Ok(Value::Null);
         }
-        return Ok(Value::Array(out));
-    }
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut map = Map::with_capacity(dict.len());
-        for (k, v) in dict.iter() {
-            let key = k.extract::<String>().map_err(|_| {
-                InvalidInputError::new_err("JSON object keys must be Python strings")
-            })?;
-            map.insert(key, py_to_json(&v)?);
+        // `bool` is a subclass of `int`, so it is checked first.
+        if let Ok(b) = obj.cast::<PyBool>() {
+            return Ok(Value::Bool(b.is_true()));
         }
-        return Ok(Value::Object(map));
+        if obj.is_instance_of::<PyInt>() {
+            if let Ok(i) = obj.extract::<i64>() {
+                return Ok(Value::Number(Number::from(i)));
+            }
+            if let Ok(u) = obj.extract::<u64>() {
+                return Ok(Value::Number(Number::from(u)));
+            }
+            return Err(self.reject("integer out of 64-bit JSON range"));
+        }
+        if obj.is_instance_of::<PyFloat>() {
+            return Number::from_f64(obj.extract::<f64>()?)
+                .map(Value::Number)
+                .ok_or_else(|| self.reject("NaN/Infinity floats are not valid JSON"));
+        }
+        if let Ok(s) = obj.cast::<PyString>() {
+            return self.string(s).map(Value::String);
+        }
+        let list = obj.cast::<PyList>().ok();
+        let dict = obj.cast::<PyDict>().ok();
+        if (list.is_some() || dict.is_some()) && depth >= self.max_depth {
+            return Err(self.reject(format!(
+                "nested deeper than {} levels (or contains itself)",
+                self.max_depth
+            )));
+        }
+        if let Some(list) = list {
+            let mut out = Vec::new();
+            for item in list.iter() {
+                out.push(self.convert(&item, depth + 1)?);
+            }
+            return Ok(Value::Array(out));
+        }
+        if let Some(dict) = dict {
+            let mut map = Map::new();
+            for (k, v) in dict.iter() {
+                let key = k
+                    .cast::<PyString>()
+                    .map_err(|_| self.reject("JSON object keys must be Python strings"))?;
+                let key = self.string(key)?;
+                if map.insert(key, self.convert(&v, depth + 1)?).is_some() {
+                    return Err(self.reject("two dictionary keys have the same text"));
+                }
+            }
+            return Ok(Value::Object(map));
+        }
+        Err(self.reject(format!(
+            "unsupported Python type for JSON conversion: {}",
+            obj.get_type().name()?
+        )))
     }
-    Err(InvalidInputError::new_err(format!(
-        "unsupported Python type for JSON conversion: {}",
-        obj.get_type().name()?
-    )))
 }
 
 /// Serializes any Rust value into native Python objects via `serde_json`.
 pub fn to_py<T: Serialize>(py: Python<'_>, val: &T) -> PyResult<Py<PyAny>> {
-    let json = serde_json::to_value(val)
-        .map_err(|e| InvalidInputError::new_err(format!("serialization failed: {e}")))?;
+    let json =
+        serde_json::to_value(val).map_err(|e| internal(format!("serialization failed: {e}")))?;
     json_to_py(py, &json)
+}
+
+fn deserialize<T: DeserializeOwned>(value: Value, label: &str) -> PyResult<T> {
+    serde_json::from_value(value).map_err(|e| invalid(label, format!("invalid {label}: {e}")))
 }
 
 /// Deserializes a Python dict/object into a strongly typed Rust request or token.
 pub fn from_py<T: DeserializeOwned>(obj: &Bound<'_, PyAny>, label: &str) -> PyResult<T> {
-    let val = py_to_json(obj)?;
-    serde_json::from_value(val)
-        .map_err(|e| InvalidInputError::new_err(format!("invalid {label}: {e}")))
+    let value = Converter::new(label, MAX_REQUEST_DEPTH).convert(obj, 0)?;
+    deserialize(value, label)
+}
+
+/// An auction search filter; a missing or `None` `limit` means 50.
+pub fn search_filter(obj: &Bound<'_, PyAny>) -> PyResult<AuctionSearchFilter> {
+    const LABEL: &str = "AuctionSearchFilter";
+    let mut value = Converter::new(LABEL, MAX_REQUEST_DEPTH).convert(obj, 0)?;
+    if let Value::Object(map) = &mut value {
+        let limit = map.entry("limit").or_insert(Value::Null);
+        if limit.is_null() {
+            *limit = Value::from(DEFAULT_SEARCH_LIMIT);
+        }
+    }
+    deserialize(value, LABEL)
+}
+
+const DEFAULT_SEARCH_LIMIT: u32 = 50;
+/// A century: far beyond any real lifetime, and small enough that adding it to a current
+/// timestamp cannot overflow.
+const MAX_DURATION_SECS: i64 = 100 * 366 * 24 * 60 * 60;
+
+/// The only way a caller's integer becomes a [`Duration`]; `Duration`'s own constructors
+/// and timestamp arithmetic panic when out of range.
+fn duration(field: &str, value: i64, unit_secs: i64) -> PyResult<Duration> {
+    value
+        .checked_mul(unit_secs)
+        .filter(|secs| secs.unsigned_abs() <= MAX_DURATION_SECS.unsigned_abs())
+        .and_then(Duration::try_seconds)
+        .ok_or_else(|| invalid(field, "duration is out of range (at most 100 years)"))
+}
+
+/// A duration given in seconds.
+pub fn seconds_arg(field: &str, value: i64) -> PyResult<Duration> {
+    duration(field, value, 1)
+}
+
+/// A duration given in hours.
+pub fn hours_arg(field: &str, value: i64) -> PyResult<Duration> {
+    duration(field, value, 3_600)
+}
+
+/// A duration given in days.
+pub fn days_arg(field: &str, value: i64) -> PyResult<Duration> {
+    duration(field, value, 86_400)
+}
+
+/// A settings dict laid over `default`. A misspelled key is an error, not a setting
+/// silently left at its default.
+pub fn overlay<T: Serialize + DeserializeOwned>(
+    obj: &Bound<'_, PyAny>,
+    default: &T,
+    field: &str,
+) -> PyResult<T> {
+    let failed = |e: serde_json::Error| invalid(field, e.to_string());
+    let mut merged = serde_json::to_value(default).map_err(failed)?;
+    let (Value::Object(given), Value::Object(known)) = (py_to_json(obj, field)?, &mut merged)
+    else {
+        return Err(invalid(field, "expected a dict"));
+    };
+    for (key, value) in given {
+        let slot = known
+            .get_mut(&key)
+            .ok_or_else(|| invalid(field, format!("unknown key `{key}`")))?;
+        *slot = value;
+    }
+    serde_json::from_value(merged).map_err(failed)
+}
+
+/// A `str` argument of a constructor. Methods get the same check from the Python wrapper
+/// in `trademaster._errors`, which cannot wrap `__new__`.
+pub fn text(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<String> {
+    obj.cast::<PyString>()
+        .map_err(|_| argument_error(obj.py(), "ArgumentTypeError", field, "must be a str"))?
+        .extract::<String>()
+        .map_err(|_| {
+            argument_error(
+                obj.py(),
+                "ArgumentValueError",
+                field,
+                "must be valid Unicode (no lone surrogates)",
+            )
+        })
+}
+
+/// A `bool` argument of a constructor.
+pub fn flag(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<bool> {
+    obj.cast::<PyBool>()
+        .map(|b| b.is_true())
+        .map_err(|_| argument_error(obj.py(), "ArgumentTypeError", field, "must be a bool"))
 }
 
 /// Parses an RFC 3339 timestamp string into `DateTime<Utc>`.
 pub fn parse_datetime(raw: &str, field: &str) -> PyResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| InvalidInputError::new_err(format!("invalid RFC3339 `{field}`: {e}")))
+        .map_err(|e| invalid(field, format!("invalid RFC3339 timestamp: {e}")))
 }
 
 /// Parses an optional RFC 3339 timestamp string.
@@ -136,6 +278,11 @@ pub fn parse_realm(s: &str) -> PyResult<RealmId> {
 /// Parses an `AccountId`.
 pub fn parse_account(s: &str) -> PyResult<AccountId> {
     AccountId::new(s).map_err(map_err)
+}
+
+/// Parses a `CharacterId`.
+pub fn parse_char(s: &str) -> PyResult<CharacterId> {
+    CharacterId::new(s).map_err(map_err)
 }
 
 /// Parses an optional `CharacterId`.
@@ -225,9 +372,12 @@ pub fn parse_priority(s: &str) -> PyResult<SpendPriority> {
         "soonest_expiring_first" => Ok(SpendPriority::SoonestExpiringFirst),
         "free_before_paid" => Ok(SpendPriority::FreeBeforePaid),
         "paid_before_free" => Ok(SpendPriority::PaidBeforeFree),
-        other => Err(InvalidInputError::new_err(format!(
-            "unknown spend priority `{other}` (expected soonest_expiring_first, free_before_paid, paid_before_free)"
-        ))),
+        other => Err(invalid(
+            "priority",
+            format!(
+                "unknown spend priority `{other}` (expected soonest_expiring_first, free_before_paid, paid_before_free)"
+            ),
+        )),
     }
 }
 
@@ -236,9 +386,10 @@ pub fn parse_metadata_patch(mode: &str, value: Value) -> PyResult<MetadataPatch>
     match mode {
         "merge_patch" => Ok(MetadataPatch::MergePatch(value)),
         "replace" => Ok(MetadataPatch::Replace(value)),
-        other => Err(InvalidInputError::new_err(format!(
-            "unknown metadata patch mode `{other}` (expected merge_patch or replace)"
-        ))),
+        other => Err(invalid(
+            "mode",
+            format!("unknown metadata patch mode `{other}` (expected merge_patch or replace)"),
+        )),
     }
 }
 
