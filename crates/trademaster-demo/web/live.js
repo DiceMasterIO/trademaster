@@ -16,11 +16,12 @@ export function start(canvas, state, code) {
   const data = new Data(), stage = new Stage(canvas, data), menu = document.getElementById('menu'), rows = new Map();
   let origin = null, film = null, running = null, seen = 0, note = 'Starting the database';
   menu.hidden = false; menu.classList.add('open');
-  menu.append(Object.assign(document.createElement('h1'), { textContent: 'TradeMaster, live' }), Object.assign(document.createElement('p'), { textContent: 'Choose a chapter. It runs now, for real. Then watch it explained.' }));
+  const intro = Object.assign(document.createElement('p'), { textContent: 'Choose a chapter. It runs now, for real. Then watch it explained.' });
+  menu.append(Object.assign(document.createElement('h1'), { textContent: 'TradeMaster, live' }), intro);
   for (const { id, title } of state.chapters) {
     const go = Object.assign(document.createElement('button'), { textContent: title, disabled: true }), watch = Object.assign(document.createElement('button'), { textContent: 'Watch it explained', className: 'film', disabled: true });
     go.onclick = () => { film = null; fetch(`/chapter/${id}`, { method: 'POST', headers: { 'x-demo': '1' } }); };
-    watch.onclick = async () => { data.sort(); const f = new Film(stage, data, code, SCENES[id]); await Promise.all(f.wait); film = { f, began: performance.now() }; menu.classList.remove('open'); };
+    watch.onclick = async () => { data.sort(); const f = new Film(stage, data, code, SCENES[id]); await Promise.all(f.wait); film = { f, began: performance.now() }; menu.classList.remove('open'); watch.blur(); };
     menu.append(go, watch); rows.set(id, { go, watch, title });
   }
   const update = () => {
@@ -29,7 +30,9 @@ export function start(canvas, state, code) {
       const last = data.chapters.findLast((c) => c.id === id); if (last?.st === 'begin') running = r.title;
       r.watch.disabled = !(last?.st === 'end' && !last.error); r.done = last?.st === 'end' ? last.error ? `Did not hold: ${last.error}` : null : null;
     }
-    for (const r of rows.values()) r.go.disabled = !ready || running !== null;
+    // The last chapter stops the servers to compare the books.
+    const closed = data.chapters.some((c) => c.id === 'audit' && c.st === 'end'); if (closed) intro.textContent = 'The books are closed, so nothing more can run. Start demo/run.sh again to play on.';
+    for (const r of rows.values()) r.go.disabled = !ready || closed || running !== null;
     note = !ready ? { database: 'Starting the database', players: 'Handing out gold and swords' }[data.boot.at(-1)?.step] ?? 'Starting' : null;
   };
   const events = new EventSource('/events');
@@ -51,7 +54,7 @@ export function start(canvas, state, code) {
     if (film) { const t = (now - film.began) / 1000; if (t < film.f.length) { film.f.frame(t); return; } film = null; menu.classList.add('open'); }
     const T = origin === null ? 0 : Math.min(data.last, now + origin - LAG), sway = Math.sin(time * 0.05) * 7, cam = { eye: [sway, 14.5, 40], at: [0, 4.4, -3], fov: 38 };
     stage.pen.clear(); stage.world.setCamera(cam.eye, cam.at, cam.fov);
-    if (note) stage.title(note, 1, { y: 176, size: 68 }); else { facts(T, 1); stage.labels(T, 1); stage.hud(T); }
+    if (note) stage.title(note, 1, { y: 176, size: 68 }); else { facts(T, 1); stage.labels(T, 1, { database: !data.chapters.length }); stage.hud(T); }
     stage.strip(T); stage.draw(T, { cam, time, stretch: 1 }); seen++;
   };
   // For checking from outside that frames are drawn.
