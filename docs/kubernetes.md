@@ -75,8 +75,9 @@ connections; with a reserve of 15 that fits `max_connections = 100`.
 
 Without PgBouncer: `P x C + W x 10 + reserve <= max_connections`.
 
-A transaction waiting for a server connection waits in PgBouncer for up to
-`query_wait_timeout` (120s). A pod whose own pool is exhausted gets `Busy`.
+A transaction waiting for a server connection waits in PgBouncer, but the pod gives up with
+`Busy` after `acquire_timeout_ms`, well before `query_wait_timeout` (120s). So does a pod
+whose own pool is exhausted.
 
 ## Installing and rolling out
 

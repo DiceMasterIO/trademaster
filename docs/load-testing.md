@@ -4,10 +4,10 @@
 ("pods") against one PostgreSQL, breaks things while they play, and then checks
 every coin and item against what the players were told.
 
-**Status of the numbers:** no clean measurement exists yet. The results below come
-from a machine that was running other heavy work. They show that nothing is lost,
-and how parts compare roughly. They are not a capacity figure. Run
-[the full measurement](#the-full-measurement) on a quiet machine.
+**In short**, on one PC that ran the players, the pods, and the database together: 20,000
+players online with 99 % of calls answered within 231 ms, and nothing lost or doubled in
+35 minutes of 3,000 players while pods, connections, and the database kept being killed.
+These are measurements of [one machine](#results), not a promise for another one.
 
 ## Run it
 
@@ -34,9 +34,10 @@ Needs Docker with 5 GB of memory, the `postgres:18` image, and an idle machine. 
 refuses to start while the 5-minute load average is above 20.
 
 ```sh
-crates/trademaster-loadtest/full-run.sh          # everything, about 80 minutes
+crates/trademaster-loadtest/full-run.sh          # everything, about 100 minutes
 crates/trademaster-loadtest/full-run.sh pods     # 1, 2, 4 and 8 pods, players without pauses
 crates/trademaster-loadtest/full-run.sh players  # 3,000 players, three times each setting
+crates/trademaster-loadtest/full-run.sh crowd    # 6,000 to 40,000 players
 crates/trademaster-loadtest/full-run.sh rates    # 800 to 2,400 actions per second, open loop
 crates/trademaster-loadtest/full-run.sh hot      # one listing, one account
 crates/trademaster-loadtest/full-run.sh soak     # 35 minutes with faults
@@ -78,48 +79,63 @@ rows, and the risk backlog every 10 seconds.
 | `terminate` | `pg_terminate_backend` on every connection |
 | `restart-db`, `kill-db` | `docker restart`; `docker kill` (SIGKILL) and start, with `fsync` on |
 
-## Results so far
+## Results
 
-AMD Ryzen 9 9950X3D (32 threads), pods and database in one Docker Desktop VM with
-7.7 GB. PostgreSQL 18.7, `shared_buffers=1GB`, `max_wal_size=4GB`, `fsync=on`,
-`synchronous_commit=on`, 16 connections per pod. Other programs kept the host at a
-load average of 60 to 350 and wrote to the same disk; a flush of 8 kB took about 5 ms.
+Measured on 23 and 24 December 2026. AMD Ryzen 9 9950X3D (16 cores, 32 threads); players,
+pods, and database in one Docker Desktop VM on it. PostgreSQL 18.7 with 4 GB, `shared_buffers=1GB`,
+`max_wal_size=4GB`, `fsync=on`, `synchronous_commit=on`, 16 connections per pod. The PC was
+nearly idle otherwise, with a desktop and a game open. A flush of the log took 4 to 6 ms.
 
-**Correctness.** Every audited run with the current code balanced exactly. That
-includes runs with 200 to 300 players and all faults above, among them restarts and SIGKILL of
-the database.
+**Correctness.** Every run below balanced exactly, to the coin and the item.
 
-**3,000 players, 5 to 10 s pause, 4 pods, jobs on every pod, 60 s.** All calls,
-about 455 per second:
+**More players**, 5 to 10 s between actions, 8 pods, jobs on every pod, prepared statements,
+one run of 60 s each after 45 s of warm-up:
 
-| Run | p50 | p95 | p99 |
+| Players | Calls per second | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- |
+| 6,000 | 908 | 0.9 ms | 13 ms | 34 ms |
+| 10,000 | 1,527 | 1.0 ms | 15 ms | 74 ms |
+| 15,000 | 2,277 | 1.1 ms | 23 ms | 116 ms |
+| 20,000 | 3,045 | 1.6 ms | 49 ms | 231 ms |
+| 40,000 | 5,780 | 73 ms | 1,178 ms | 1,661 ms |
+
+The goal is 250 ms at p99, so 20,000 is what this machine serves well. At 40,000 nothing was
+lost, but the risk consumer fell 282,000 events behind, so it could not go on like that.
+
+**3,000 players**, 4 pods, jobs on every pod, 60 s, all runs:
+
+| Setting | Runs | Calls per second | p99 |
 | --- | --- | --- | --- |
-| Before the changes below | 15 ms | 102 ms | 184 ms |
-| Unnamed statements, 1st | 19 ms | 103 ms | 181 ms |
-| Unnamed statements, 2nd | 19 ms | 125 ms | 339 ms |
-| Unnamed statements, 3rd | 40 ms | 1,041 ms | 2,890 ms |
-| Prepared statements | 17 ms | 156 ms | 791 ms |
+| 5 to 10 s pause, unnamed statements | 5 | 454 to 458 | 21 to 35 ms |
+| 5 to 10 s pause, prepared statements | 5 | 455 to 460 | 18 to 157 ms |
+| 1 to 3 s pause, prepared statements | 5 | 1,464 to 1,686 | 38, 119, 165, 257 and 6,711 ms |
 
-The goal of 250 ms at p99 was met in two of five runs. In the slow ones most active
-connections were waiting for the log to reach the disk. Whether the goal holds on
-a quiet machine is open. The 1st run shared its database with a test suite.
+In the slowest run nearly all active connections waited for the log to reach the disk, for
+seconds. The next run was normal again. We take it for a stall of the PC's disk but have not
+proven it.
 
-**More pods, 1,000 players without pauses, prepared statements, one 30 s run each:**
+**More pods**, 1,000 players without any pause, one 30 s run each. Every step adds, but
+pods, players, and database compete for the same cores and the same disk:
 
-| Pods | Connections | Calls per second |
-| --- | --- | --- |
-| 1 | 16 | 978 |
-| 2 | 32 | 2,025 |
-| 4 | 64 | 3,177 |
-| 8 | 128 | 2,778 |
+| Pods | Connections | Calls per second | p99 |
+| --- | --- | --- | --- |
+| 1 | 16 | 3,809 | 815 ms |
+| 2 | 32 | 6,243 | 678 ms |
+| 4 | 64 | 7,814 | 495 ms |
+| 8 | 128 | 9,801 | 472 ms |
 
-Not separable from the other load: whether 8 pods were slower because of the
-connections or because the host was busier (load average 130 instead of 107).
+**Steady rates**, 3,000 players, 4 pods, actions on a fixed schedule: from 920 to 2,700 calls
+per second p99 stayed between 29 and 213 ms. The highest rate tried had 116 ms.
 
-**One hot account.** 400 players without pauses paying one account got 48 payments
-per second. Each payment holds the account's lock until its commit is on disk, so
-the disk's flush time is the limit, and more pods do not help. The same holds for
-bids on one listing. Payments between random players reached 1,634 per second.
+**One hot account.** 300 players without pauses paying one account got 218 payments per
+second. Each payment holds the account's lock until its commit is on disk, so more pods do
+not help. Payments between random players reached 4,389 per second.
+
+**Endurance.** 35 minutes, 3,000 players, 4 pods: 21 pods killed, all connections closed 13
+times, terminated 9 times, and silenced 6 times, 5 rolling updates, and the database
+restarted 3 times and killed twice. 452,649 confirmed calls, no difference in the audit.
+The longest time without any answer was 14 s. p50 was 1.2 ms and p99, with the outages in
+it, 4.7 s. Pods stayed at 30 MB of memory, though none of them lived for the whole run.
 
 ## What was found and fixed
 
@@ -131,6 +147,7 @@ bids on one listing. Payments between random players reached 1,634 per second.
 | Connections were mostly idle in a transaction, waiting for the next statement | `pg_stat_activity` | a payment takes 24 round trips instead of 46, or 14 instead of 27 with prepared statements (counted on the wire) |
 | `INSERT .. ON CONFLICT DO NOTHING` on an existing wallet waited for whoever was changing it | 1.7 ms mean in `pg_stat_statements` | existing wallets are not touched |
 | Several risk workers slowed each other down | backlog after 35 s: 3,306 events with 4 pods, 75 with 1 | workers step aside; 55 with 4 pods |
+| Pruning empty escrow accounts read all of the last seven days each time | 0.17 s after a minute, 1.8 s after 35 minutes | an index on their creation; recent ones are passed over |
 
 ## Sizing
 
@@ -150,9 +167,11 @@ bids on one listing. Payments between random players reached 1,634 per second.
 
 - Pods and database share one machine, one kernel and one disk. No real network
   between them, no replica, and no failover was tested.
-- The soak of 30 minutes or more has not been run, so nothing is known about memory
-  growth or bloat over time.
-- The highest sustainable rate has not been determined.
+- The endurance run was made before the change to pruning in the table above; the other
+  tables, except the steady rates, the hot account, and nine of the 15 runs with 3,000
+  players,
+  after it.
+- 35 minutes say little about memory growth or bloat over weeks.
 - Runs are short and start with an almost empty database.
 - PgBouncer itself was not in the path; only its mode (`unnamed statements`) was used.
 - Requests carry no metadata to speak of, and there is one currency.
