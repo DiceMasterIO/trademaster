@@ -538,6 +538,9 @@ async fn upgrade_stops_when_something_is_held_under_an_id_with_surrounding_white
          INSERT INTO {{S}}.currency_accounts (account_key, realm_id, account_id, currency_id, bucket, balance) \
              SELECT 'player:eu:' || subject_id || ':_:gold:free:none', 'eu', subject_id, 'gold', 'free', \
                     CASE external_account_id WHEN 'bob' THEN 0 ELSE 95 END FROM {{S}}.subject_identities; \
+         INSERT INTO {{S}}.currency_accounts (account_key, realm_id, account_id, currency_id, bucket, balance) \
+             VALUES ('player:eu:00000000-0000-4000-8000-000000000003:_: gold:free:none', 'eu', \
+                     '00000000-0000-4000-8000-000000000003', ' gold', 'free', 7); \
          INSERT INTO {{S}}.item_instances (instance_id, realm_id, template_id, account_id, container_id, quantity, binding_policy) \
              VALUES (gen_random_uuid(), 'eu', 'sword', E'eve\\u00a0', 'bag ', 1, 'unbound'); \
          INSERT INTO {{S}}.trade_sessions (trade_id, realm_id, status, expires_at, created_at, initiator_account_id, counterparty_account_id) \
@@ -551,7 +554,11 @@ async fn upgrade_stops_when_something_is_held_under_an_id_with_surrounding_white
         "{err}"
     );
     assert!(err.contains("'eve") && err.contains("'dan '"), "{err}");
-    assert!(!err.contains("big bob"), "{err}");
+    // Nothing can be done about the currency " gold", so it is no reason to stop.
+    assert!(
+        !err.contains("big bob") && !err.contains("' gold'"),
+        "{err}"
+    );
     let newest = "SELECT max(version)::BIGINT FROM {{S}}.schema_migrations";
     assert_eq!(count(&econ, newest).await, 2);
 

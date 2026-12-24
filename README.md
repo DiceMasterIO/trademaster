@@ -798,13 +798,18 @@ does the same for other programs. `outbox-consumers` shows the resulting backlog
    - `account ids in live tables have no identity`: see step 5.
    - `account ids starting with "erased:" are reserved` (error): rename those
      accounts, then migrate again.
-   - `money or items are held under ids that begin or end with whitespace`
-     (error, before anything was changed): this release refuses such ids. For an
-     account, choose an id nobody else has and set it in
-     `subject_identities.external_account_id` and `item_instances.account_id`; the
-     wallet follows. For a character, currency, or realm, start the old release
-     again and move the money and items to an id without the whitespace. Let open
-     trades and auctions of such accounts end there too. Then migrate again.
+   - `money or items are held under account ids that begin or end with whitespace`
+     (error, before anything was changed): this release refuses such ids. On the
+     old release, let open trades and auctions of these accounts end. Then rename
+     each account to an id nobody else has, within its realm, in all four places:
+     `subject_identities.external_account_id`, `item_instances.account_id`,
+     `quarantined_accounts.account_id`, and `iap_currency_grants.account_id`. The
+     wallet follows. Leaving out the third would unfreeze a frozen player. Then
+     migrate again.
+   - `held under a realm, character, currency, or purchase id that begins or ends
+     with whitespace`: only software that skipped the checks of 1.0.0 could store
+     these. They stay in the books, but no call can reach them. Grant the owners
+     the same again under a clean id if they are to have it.
 5. **Run erasure again** (`anonymize`) for every player erased before the
    upgrade, and before any worker, sweep, or server starts: a sweep would
    register the old id again. Earlier releases left their ids in items, trades,

@@ -18,26 +18,24 @@ LOCK TABLE {{S}}.outbox_events IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE {{S}}.rejected_attempts IN SHARE MODE;
 
 -- Ids that begin or end with whitespace are refused from now on, so nobody could reach what is
--- held under one. The old release still can: this comes first and changes nothing.
+-- held under one. An account can be renamed: stop before anything has changed. The others
+-- cannot, and often were out of reach before: only report them.
 DO $$
 DECLARE
     padded CONSTANT TEXT := '^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]'
         '|[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]$';
-    owners TEXT;
+    found TEXT;
 BEGIN
-    SELECT string_agg(owner, '; ') INTO owners FROM (
-        SELECT format('%s of currency %L in realm %L, account %L, character %L',
-                      c.balance, c.currency_id, c.realm_id,
-                      COALESCE(s.external_account_id, c.account_id), c.character_id) AS owner
+    SELECT string_agg(entry, '; ') INTO found FROM (
+        SELECT format('%s of currency %L of account %L in realm %L',
+                      c.balance, c.currency_id, s.external_account_id, c.realm_id) AS entry
           FROM {{S}}.currency_accounts c
-          LEFT JOIN {{S}}.subject_identities s ON s.subject_id::TEXT = c.account_id
-         WHERE c.balance <> 0 AND c.account_id <> 'system'
-           AND (c.realm_id ~ padded OR c.currency_id ~ padded OR c.character_id ~ padded
-                OR s.external_account_id ~ padded)
+          JOIN {{S}}.subject_identities s ON s.subject_id::TEXT = c.account_id
+         WHERE c.balance <> 0 AND s.external_account_id ~ padded
         UNION ALL
-        SELECT format('item %s in realm %L, account %L', i.instance_id, i.realm_id, i.account_id)
+        SELECT format('item %s of account %L in realm %L', i.instance_id, i.account_id, i.realm_id)
           FROM {{S}}.item_instances i
-         WHERE i.realm_id ~ padded OR i.account_id ~ padded
+         WHERE i.account_id ~ padded
         UNION ALL
         SELECT format('open trade %s of accounts %L and %L', t.trade_id, t.initiator_account_id, t.counterparty_account_id)
           FROM {{S}}.trade_sessions t
@@ -47,10 +45,29 @@ BEGIN
           FROM {{S}}.auction_listings a
          WHERE (a.status = 'active' OR a.payout_status = 'held')
            AND (a.seller_account_id ~ padded OR a.highest_bidder_account_id ~ padded)
-        LIMIT 20) found;
-    IF owners IS NOT NULL THEN
-        RAISE EXCEPTION 'trademaster: money or items are held under ids that begin or end with whitespace, which this release refuses; see "Upgrading from 1.0.0" in the README. Up to 20 of them: %', owners
+        LIMIT 20) entries;
+    IF found IS NOT NULL THEN
+        RAISE EXCEPTION 'trademaster: money or items are held under account ids that begin or end with whitespace, which this release refuses; see "Upgrading from 1.0.0" in the README. Up to 20 of them: %', found
             USING ERRCODE = '55000';
+    END IF;
+
+    SELECT string_agg(entry, '; ') INTO found FROM (
+        SELECT format('%s of currency %L, character %L, realm %L, key %L',
+                      c.balance, c.currency_id, c.character_id, c.realm_id, c.account_key) AS entry
+          FROM {{S}}.currency_accounts c
+         WHERE c.balance <> 0 AND c.account_id <> 'system'
+           AND (c.realm_id ~ padded OR c.currency_id ~ padded OR c.character_id ~ padded)
+        UNION ALL
+        SELECT format('item %s in realm %L', i.instance_id, i.realm_id)
+          FROM {{S}}.item_instances i
+         WHERE i.realm_id ~ padded
+        UNION ALL
+        SELECT format('purchase %L in realm %L', g.provider_tx_id, g.realm_id)
+          FROM {{S}}.iap_currency_grants g
+         WHERE g.provider_tx_id ~ padded
+        LIMIT 20) entries;
+    IF found IS NOT NULL THEN
+        RAISE WARNING 'trademaster: held under a realm, character, currency, or purchase id that begins or ends with whitespace, and out of reach of this release. Up to 20 of them: %', found;
     END IF;
 END;
 $$;
