@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Full measurement: pods 1/2/4/8, 3,000 players, fixed rates, hot spots, and a chaos soak.
+# Full measurement: pods 1/2/4/8, 3,000 players, fixed rates, up to 20,000 players,
+# hot spots, and a chaos soak.
 # Needs Docker, the image postgres:18, and an otherwise idle machine. See docs/load-testing.md.
 #
-#   full-run.sh             everything, about 80 minutes
-#   full-run.sh pods|players|rates|hot|soak ...    only these parts
+#   full-run.sh             everything, about 95 minutes
+#   full-run.sh pods|players|crowd|rates|hot|soak ...    only these parts
 #
 # OUT=<dir>          where results go (default: target/loadtest-results)
 # REPEAT=3           repetitions of the 3,000-player runs
@@ -95,6 +96,13 @@ rates() {
   done
 }
 
+# More players than a single database is meant for, to find out where it ends.
+crowd() {
+  for n in 6000 10000 15000 20000; do
+    run "crowd-$n" --players "$n" --pods 8 --jobs --direct --secs 60 --warmup-secs 45
+  done
+}
+
 hot() {
   local common=(--players 300 --pods 4 --direct --secs 40 --warmup-secs 10)
   run hot-bid-one-listing "${common[@]}" --scenario hot-bid --think-ms 2000:5000
@@ -131,11 +139,11 @@ soak() {
 }
 
 if (($# == 0)); then
-  set -- pods players rates hot soak
+  set -- pods players crowd rates hot soak
 fi
 for part in "$@"; do
   case $part in
-    pods | players | rates | hot | soak) "$part" ;;
+    pods | players | crowd | rates | hot | soak) "$part" ;;
     *)
       echo "unknown part: $part" >&2
       exit 2

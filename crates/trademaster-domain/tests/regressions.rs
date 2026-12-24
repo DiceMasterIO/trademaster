@@ -357,3 +357,24 @@ fn ids_that_differ_only_in_surrounding_whitespace_never_become_one_owner() {
     }
     assert!(trademaster_domain::AccountId::new("a b").is_ok());
 }
+
+#[test]
+fn what_is_left_after_repaying_promotional_debt_does_not_depend_on_the_order_of_a_refund() {
+    use trademaster_domain::{CurrencyPosting, promo::PromoBuckets};
+    let bucket = |expiry: i64| format!("player:eu:p:_:gold:promo_expiring:{expiry}");
+    let (early, late) = (bucket(1_798_112_121_000), bucket(1_798_127_652_000));
+    let refund = |parts: [(&String, i64); 2]| {
+        let postings = parts.map(|(key, delta)| CurrencyPosting {
+            account_key: key.clone(),
+            delta,
+        });
+        let accounts = [(early.as_str(), 0), (late.as_str(), -54)];
+        let mut balances = [0, -54];
+        for p in PromoBuckets::new(accounts, Default::default()).refund_all(postings.to_vec()) {
+            balances[usize::from(p.account_key == late)] += p.delta;
+        }
+        balances
+    };
+    assert_eq!(refund([(&early, 39), (&late, 18)]), [0, 3]);
+    assert_eq!(refund([(&late, 18), (&early, 39)]), [0, 3]);
+}

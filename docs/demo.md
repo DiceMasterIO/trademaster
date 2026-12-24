@@ -63,16 +63,35 @@ Music and effects are computed by `src/score.rs` and get quieter under the voice
 
 ### The numbers of chapter 15
 
-The bars are measured in the run itself. The large numbers after them come from a longer, separate load
-test (see [load-testing.md](load-testing.md)). Write its results to `demo/voiceover/scale-results.json`:
+They come from the separate [load test](load-testing.md), not from the run behind the pictures, and the
+screen says so. Write them to `demo/voiceover/scale-results.json`:
 
-| Field | Meaning |
-| --- | --- |
-| `pods`, `players` | Game server processes, and players online at the same time |
-| `calls_per_second`, `p99_ms` | Calls answered by all pods together, and the 99th percentile of their latency |
-| `machine`, `settings`, `date` | Processor and what shared it, what the numbers depend on, day of the test |
+```json
+{
+  "machine": "...", "settings": "...", "date": "YYYY-MM-DD",
+  "scaling_players": 0,
+  "scaling": [{ "pods": 1, "calls_per_second": 0 }, { "pods": 2, "calls_per_second": 0 }],
+  "players": [{ "players": 0, "pods": 0, "calls_per_second": 0, "p99_ms": 0, "note": "..." }],
+  "endurance": {
+    "minutes": 0, "players": 0, "servers_killed": 0, "connections_cut": 0, "rolling_updates": 0,
+    "database_faults": 0, "confirmed_changes": 0, "lost": 0, "duplicated": 0
+  }
+}
+```
 
-Without this file the film is not finished, because there is nothing true to show.
+| Field | Meaning | Where |
+| --- | --- | --- |
+| `machine` | Processor | Every shot |
+| `settings` | What the numbers depend on, in one sentence: what shared the machine, and durability | Every shot |
+| `date` | Day of the test | Every shot |
+| `scaling_players` | Players of the scaling test, who do not pause between calls | 15-02 |
+| `scaling` | At least two steps with a growing number of server processes; `calls_per_second` of all together | 15-02, one bar each |
+| `players` | One to three results with players who pause, side by side. `players` online at once, `pods`, `calls_per_second`, `p99_ms`, and a `note` of a few words on what the result is | 15-03 |
+| `endurance` | The long run with faults. `connections_cut`: times all connections were cut or went silent. `rolling_updates`: times every server was replaced. `database_faults`: restarts and kills. `confirmed_changes`: compared with the database at the end. `lost`: coins missing. `duplicated`: items that exist too often | After 15-03 |
+
+Every field is needed, unknown ones are refused, and rates, players and latencies cannot be zero. Faults,
+`lost` and `duplicated` can: the film shows what the file says, and a loss in red. Without the file the
+film is not finished. Calls per second are rounded down and latencies up. Nothing is multiplied or estimated.
 
 **The film does not say what did not happen.** Lines that state a result, such as "each sword was
 delivered exactly once", are tied to the check of that chapter. If it failed in this run, rendering
@@ -115,7 +134,7 @@ demo does. The picture of two worlds in the chapter on scaling is a drawing, and
 | `rolling` | 12 | Every server is drained, stopped and replaced | Calls answered meanwhile, and unexpected errors |
 | `sellers` | 13 | A herb sold for 22 times the usual price; money sent in a circle | Payout held, two flags; also how many ordinary players were flagged |
 | `stolen` | 14 | The stolen sword is sold twice, then unwound newest first | The victim has it, and every purse is as before |
-| `scale` | 15 | Players without pauses on 1, 2, 4 and 8 servers | Measured calls per second |
+| `scale` | 15 | Players without pauses on 1, 2, 4 and 8 servers. The film shows the picture of this run and the numbers of the load test; the interactive version shows the numbers of the run | Measured calls per second |
 | `tamper` | 16 | The ledger is edited by hand (refused), then a balance (found) | The counter shows exactly the amount; the audit names the wallet by its id |
 | `audit` | 17 | The servers stop. The notes each kept of what its players were told are compared with the database, as in the [load test](load-testing.md) | No difference |
 

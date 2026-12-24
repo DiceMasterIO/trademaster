@@ -184,47 +184,123 @@ pub fn load(script: &Path, audio: &Path) -> Result<Vec<Line>> {
     Ok(lines)
 }
 
-/// The separate, long load test that chapter 15 quotes. Written by hand or by the load test,
-/// never by this program.
+/// The separate load test that chapter 15 quotes. Written by whoever ran it, never by this
+/// program. Every field is needed; `docs/demo.md` explains them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measured {
-    /// Game server processes.
-    pub pods: u32,
-    /// Players online at the same time.
-    pub players: u32,
-    /// Calls answered per second, all pods together.
-    pub calls_per_second: f64,
-    /// 99th percentile of the latency of all calls in milliseconds.
-    pub p99_ms: f64,
-    /// Processor and what shared it.
+    /// Processor.
     pub machine: String,
-    /// Settings that decide what the numbers mean, such as durability.
+    /// What the numbers depend on: what shared the machine, and durability.
     pub settings: String,
     /// Day of the measurement.
     pub date: String,
+    /// Players in the scaling test, who do not pause between two calls.
+    pub scaling_players: u32,
+    /// The same players on more and more servers.
+    pub scaling: Vec<Scaling>,
+    /// Players with pauses, as many as were online at once. One to three results.
+    pub players: Vec<Online>,
+    /// The long run with faults.
+    pub endurance: Endurance,
+}
+
+/// One step of the scaling test.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scaling {
+    /// Game server processes.
+    pub pods: u32,
+    /// Calls answered per second, all servers together.
+    pub calls_per_second: f64,
+}
+
+/// One result with a number of players online at once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Online {
+    /// Players online at once.
+    pub players: u32,
+    /// Game server processes.
+    pub pods: u32,
+    /// Calls answered per second, all servers together.
+    pub calls_per_second: f64,
+    /// 99th percentile of the latency of all calls in milliseconds.
+    pub p99_ms: f64,
+    /// A few words on what this result is.
+    pub note: String,
+}
+
+/// The long run with faults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endurance {
+    /// Length in minutes.
+    pub minutes: u32,
+    /// Players online at once.
+    pub players: u32,
+    /// Servers killed with SIGKILL.
+    pub servers_killed: u32,
+    /// Times all database connections were cut or went silent.
+    pub connections_cut: u32,
+    /// Times every server was replaced.
+    pub rolling_updates: u32,
+    /// Restarts and kills of the database.
+    pub database_faults: u32,
+    /// Changes the players were told had happened, all compared with the database.
+    pub confirmed_changes: u64,
+    /// Coins missing at the end.
+    pub lost: u64,
+    /// Items that existed more often than they were made.
+    pub duplicated: u64,
 }
 
 impl Measured {
-    /// Reads the file; an absent one is `None`, an incomplete one an error.
+    /// Reads the file; an absent one is `None`, an incomplete or impossible one an error.
     pub fn read(path: &Path) -> Result<Option<Self>> {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Ok(None);
         };
-        let m: Self = serde_json::from_str(&text)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+        let read = || -> Result<Self> {
+            let m: Self = serde_json::from_str(&text)?;
+            m.check()?;
+            Ok(m)
+        };
+        read()
+            .map(Some)
+            .with_context(|| format!("cannot use {}", path.display()))
+    }
+
+    fn check(&self) -> Result<()> {
+        let texts = [&self.machine, &self.settings, &self.date];
+        let mut texts = texts
+            .into_iter()
+            .chain(self.players.iter().map(|p| &p.note));
+        ensure!(texts.all(|t| !t.trim().is_empty()), "a text is empty");
         ensure!(
-            m.pods > 0
-                && m.players > 0
-                && m.calls_per_second > 0.0
-                && m.p99_ms > 0.0
-                && ![&m.machine, &m.settings, &m.date]
-                    .iter()
-                    .any(|t| t.trim().is_empty()),
-            "{} has empty or zero values",
-            path.display()
+            self.scaling_players > 0
+                && self.scaling.len() >= 2
+                && self.scaling.iter().all(|s| s.calls_per_second > 0.0)
+                && self.scaling.iter().all(|s| s.pods > 0)
+                && self.scaling.is_sorted_by(|a, b| a.pods < b.pods),
+            "`scaling` needs at least two steps with more and more pods, and no zeros"
         );
-        Ok(Some(m))
+        ensure!(
+            (1..=3).contains(&self.players.len())
+                && self.players.iter().all(|p| p.players > 0 && p.pods > 0)
+                && self
+                    .players
+                    .iter()
+                    .all(|p| p.calls_per_second > 0.0 && p.p99_ms > 0.0),
+            "`players` needs one to three results without zeros"
+        );
+        // Zeros among the faults are possible, and so is a loss: the film shows what is here.
+        let e = &self.endurance;
+        ensure!(
+            e.minutes > 0 && e.players > 0 && e.confirmed_changes > 0,
+            "`endurance` needs its length, players and confirmed changes"
+        );
+        Ok(())
     }
 }
 
@@ -307,21 +383,51 @@ mod tests {
         assert!(trim(&[0.001; RATE]).is_none());
     }
 
+    /// Obviously invented numbers. Real ones belong into `demo/voiceover/scale-results.json`.
+    fn invented() -> serde_json::Value {
+        serde_json::json!({
+            "machine": "Abacus with 7 beads", "settings": "all in one drawer", "date": "1111-11-11",
+            "scaling_players": 11,
+            "scaling": [{ "pods": 1, "calls_per_second": 11.1 }, { "pods": 2, "calls_per_second": 22.2 }],
+            "players": [{ "players": 33, "pods": 3, "calls_per_second": 3.3, "p99_ms": 333.0,
+                          "note": "invented" }],
+            "endurance": { "minutes": 1, "players": 11, "servers_killed": 0, "connections_cut": 1,
+                           "rolling_updates": 1, "database_faults": 1, "confirmed_changes": 111,
+                           "lost": 0, "duplicated": 0 }
+        })
+    }
+
     #[test]
     fn measured_numbers_must_be_complete() {
         let path = std::env::temp_dir().join(format!("tm-scale-{}.json", uuid::Uuid::new_v4()));
         assert!(Measured::read(&path).unwrap().is_none());
-        let good = r#"{"pods": 4, "players": 9, "calls_per_second": 1.5, "p99_ms": 2.0,
-                       "machine": "m", "settings": "s", "date": "2026-01-01"}"#;
-        std::fs::write(&path, good).unwrap();
-        assert_eq!(Measured::read(&path).unwrap().unwrap().pods, 4);
-        for bad in [
-            good.replace("9,", "0,"),
-            good.replace(r#""s""#, r#""""#),
-            "{}".into(),
-        ] {
-            std::fs::write(&path, bad).unwrap();
-            assert!(Measured::read(&path).is_err());
+        let read = |value: &serde_json::Value| {
+            std::fs::write(&path, value.to_string()).unwrap();
+            Measured::read(&path)
+        };
+        assert_eq!(read(&invented()).unwrap().unwrap().scaling.len(), 2);
+
+        // Without any one field, at every level, the file is refused.
+        for place in ["", "/scaling/0", "/players/0", "/endurance"] {
+            let fields = invented().pointer(place).unwrap().clone();
+            for name in fields.as_object().unwrap().keys() {
+                let mut value = invented();
+                let object = value.pointer_mut(place).unwrap().as_object_mut().unwrap();
+                object.remove(name);
+                assert!(read(&value).is_err(), "accepted without {place}/{name}");
+            }
+        }
+        let cases = [
+            ("/machine", serde_json::json!(" ")),
+            ("/players", serde_json::json!([])),
+            ("/players/0/p99_ms", serde_json::json!(0.0)),
+            ("/scaling/1/pods", serde_json::json!(1)),
+            ("/endurance/confirmed_changes", serde_json::json!(0)),
+        ];
+        for (place, wrong) in cases {
+            let mut value = invented();
+            *value.pointer_mut(place).unwrap() = wrong;
+            assert!(read(&value).is_err(), "accepted a wrong {place}");
         }
         std::fs::remove_file(&path).unwrap();
     }

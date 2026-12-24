@@ -21,7 +21,7 @@ export class Narrated {
   constructor(stage, data, code, lines, draft, measured, part) {
     this.measured = measured;
     this.doubts = [];
-    this.f = new Film(stage, data, code, null); this.wait = this.f.wait; this.s = stage; this.d = data; this.p = stage.pen; this.lines = lines; this.p.instant = true;
+    this.f = new Film(stage, data, code, null); this.wait = this.f.wait; this.s = stage; this.d = data; this.p = stage.pen; this.lines = lines; this.p.instant = true; this.f.measured = measured;
     const own = this.own(), scenes = new Map([...this.f.all, ...own].map((x) => [x.id, x])), plan = this.plan();
     this.chapters = [...new Set(lines.map((l) => l.chapter))]; this.shots = []; this.placed = [];
     // A part can be given by its first and last line. Only what is shown has to be true.
@@ -189,10 +189,28 @@ export class Narrated {
     add({ id: 'zeros', at: (u, t, x) => x.chapter < '17' ? (d.began('tamper') ?? 0) - 1500 + u * 100 : (d.proof('audit')?.t ?? d.last) - 100, cues: [[0.3, 'soft'], [1.4, 'soft']], cam: [[0, [0, 9, 27], [0, 5.4, -1], 38], [14, [0, 10, 30], [0, 5.4, -1], 38]], look: calm(0.86),
       type: (u, T) => { const q = d.sumAt(T); [['Gold missing', q?.missing], ['Swords duplicated', q?.dupes]].forEach(([l, n], i) => p.with(during(u, 0.2 + i * (f.arg === 'end' ? 1.6 : 0.3)), () => { const x = i ? 1340 : 580; p.digits(num(n ?? 0), x, 610, 330, n === 0 ? GOLD : RED, { align: 'center' }); p.text(l, x, 710, 44, IVORY, { align: 'center' }); })); } });
     add({ id: 'night', at: (u, t, x) => (d.began('dupe') ?? 0) - 900 + (t - x.entered) * 150, cues: [[0.2, 'low', 0.8], [2.4, 'low']], cam: [[0, [town[0] + 9, 7, town[2] + 19], [town[0] + 3, 3, town[2]], 38], [8, [town[0] + 4, 4, town[2] + 11], [town[0] + 1, 2.2, town[2]], 38]], look: (u) => ({ dim: mix(0, 0.45, smooth(1.4, 3, u)), tint: [1, 0.45, 0.32, 0.5 * smooth(1.8, 3.2, u)] }), type: () => {} });
-    add({ id: 'measured', at: (u, t, x) => (d.ended('scale') ?? 0) - 1200 + (t - x.entered) * 60, cues: [[0.4, 'soft'], [0.9, 'coin', 0.6], [1.4, 'coin', 0.6], [1.9, 'coin', 0.6], [2.4, 'coin', 0.6], [4, 'soft']], cam: sea, look: calm(0.88), type: (u) => {
-      const m = this.measured, show = (v) => m ? v() : '—';
-      [['game server pods', show(() => num(m.pods))], ['players at the same time', show(() => num(m.players))], ['calls answered a second', show(() => num(m.calls_per_second))], ['ms, 99 of 100 calls are faster', show(() => m.p99_ms < 10 ? m.p99_ms.toFixed(1) : num(m.p99_ms))]].forEach(([label, value], i) => p.with(during(u, 0.4 + i * 0.5), () => { const x = M + (i % 2) * 880, y = 400 + Math.floor(i / 2) * 230; p.digits(value, x, y, 150, GOLD); p.text(label, x + 4, y + 52, 38, IVORY); }));
-      p.with(during(u, 3), () => { p.line(M, 740, W - M, 740, 'rgba(239,232,218,.25)', 2); if (!m) { p.text('Not measured yet', M, 800, 40, RED, { weight: 500 }); return; } p.text(m.machine, M, 800, 36, IVORY, { weight: 500 }); p.text(m.settings, M, 850, 30, DIM); p.text(`Separate load test, ${m.date}. The bars before come from this run.`, M, 900, 30, DIM); });
+    // The results of the separate load test. Rates are rounded down and latencies up.
+    const m = this.measured, quiet = (u, t, x) => (d.ended('scale') ?? 0) - 1200 + (t - x.entered) * 60, missing = () => p.text('Not measured yet', M, 420, 60, RED, { weight: 500 });
+    const source = (y, k) => p.with(k, () => { p.wrap(`${m.machine}. ${m.settings}. Load test of ${m.date}.`.replace(/\.\./g, '.'), 26, W - 2 * M).slice(0, 2).forEach((l, i) => p.text(l, M, y + i * 34, 26, DIM)); });
+    add({ id: 'measured', at: quiet, cues: [[0.2, 'soft'], [0.8, 'coin', 0.6], [1.5, 'coin', 0.6], [2.2, 'coin', 0.6]], cam: sea, look: calm(0.88), type: (u) => {
+      if (!m) { missing(); return; }
+      const n = m.players.length, wide = (W - 2 * M) / n;
+      m.players.forEach((r, i) => p.with(during(u, 0.2 + i * 0.7), () => {
+        const x = M + i * wide, late = r.p99_ms < 10 ? (Math.ceil(r.p99_ms * 10) / 10).toFixed(1) : num(Math.ceil(r.p99_ms)); if (i) p.line(x - 34, 290, x - 34, 800, 'rgba(239,232,218,.2)', 2);
+        p.digits(num(r.players), x, 384, n > 2 ? 118 : 140, GOLD); p.text('players online at once', x + 4, 434, 34, IVORY); p.text(`on ${num(r.pods)} server${r.pods > 1 ? 's' : ''}`, x + 4, 474, 28, DIM);
+        p.digits(num(Math.floor(r.calls_per_second)), x, 584, 74, IVORY); p.text('calls a second', x + 4, 624, 30, DIM);
+        const w = p.digits(late, x, 720, 74, IVORY); p.text('ms', x + w + 12, 720, 40, IVORY); p.text('or less for 99 % of the answers', x + 4, 760, 30, DIM); p.wrap(r.note, 28, wide - 70).slice(0, 1).forEach((l) => p.text(l, x + 4, 812, 28, GOLD));
+      }));
+      source(888, during(u, 0.8));
+    } });
+    add({ id: 'endurance', at: quiet, cues: [[0.2, 'low', 0.5], [1.4, 'stamp', 0.6], [2.0, 'stamp', 0.6], [2.6, 'stamp', 0.6], [3.2, 'stamp', 0.6], [5, 'chime', 0.8]], cam: sea, look: calm(0.88), type: (u) => {
+      if (!m) { missing(); return; }
+      const e = m.endurance, wide = (W - 2 * M) / 4, many = (n, a, b) => n === 1 ? a : b;
+      p.with(during(u, 0.1, undefined, 0.6), () => p.text(`${num(e.minutes)} minutes, ${num(e.players)} players, and we kept breaking things`, M, 196, 58, IVORY, { face: DISPLAY, weight: 500 }));
+      [[e.servers_killed, many(e.servers_killed, 'server killed', 'servers killed')], [e.connections_cut, 'times all connections\ncut or silenced'], [e.rolling_updates, many(e.rolling_updates, 'time every server\nreplaced', 'times every server\nreplaced')], [e.database_faults, many(e.database_faults, 'restart or kill\nof the database', 'restarts or kills\nof the database')]].forEach(([n, l], i) => p.with(during(u, 1.4 + i * 0.6), () => { const x = M + i * wide; p.digits(num(n), x, 400, 112, IVORY); l.split('\n').forEach((q, k) => p.text(q, x + 4, 452 + k * 38, 32, DIM)); }));
+      p.with(during(u, 4.4), () => p.line(M, 540, W - M, 540, 'rgba(239,232,218,.25)', 2));
+      [[e.lost, many(e.lost, 'coin lost', 'coins lost'), 5], [e.duplicated, many(e.duplicated, 'item duplicated', 'items duplicated'), 5.5]].forEach(([n, l, at], i) => p.with(during(u, at), () => { const x = M + i * 2 * wide, w = p.digits(num(n), x, 720, 190, n === 0 ? GOLD : RED); p.text(l, x + w + 34, 716, 56, IVORY, { weight: 500 }); }));
+      p.with(during(u, 6), () => p.text(`${num(e.confirmed_changes)} confirmed changes, all compared with the database afterwards.`, M + 4, 800, 32, IVORY)); source(888, during(u, 6.4));
     } });
     add({ id: 'worlds', at: (u, t, x) => (d.ended('scale') ?? 0) - 1200 + (t - x.entered) * 60, cues: [[0.3, 'soft'], [2.4, 'swell']], cam: sea, look: calm(0.88), type: (u) => {
       [['World 1', 0.2, 560], ['World 2', 2.4, 1360]].forEach(([title, at, x]) => p.with(during(u, at), () => { for (let i = 0; i < 5; i++) { const a = -Math.PI * (0.06 + 0.22 * i), X = x + Math.cos(a) * 270, Y = 600 + Math.sin(a) * 200; p.line(x, 600, X, Y, 'rgba(224,176,86,.4)', 3); p.box(X - 34, Y - 26, 68, 52, 6, '#1a242a', IVORY, 3); halo(X + 16, Y, 16); } drum(x, 605, 70); name(title, x, 760, 50); p.text('its own servers and database', x, 806, 30, DIM, { align: 'center' }); }));
@@ -215,7 +233,7 @@ export class Narrated {
   plan() {
     const { d } = this, ok = (id) => d.proof(id)?.ok === true, one = (scene, keys, o = {}) => ({ shots: [{ scene, keys, ...o }], after: o.after, needs: o.needs });
     const crash = d.db.find((e) => e.st === 'killed')?.t ?? 0, up = d.db.find((e) => e.st === 'up' && e.t > crash)?.t ?? crash, B = 5 + clamp((up - crash) / 1000, 7, 10), S = 4 + (d.proof('scale')?.v.steps.length ?? 4) * 5;
-    const naive = d.mark('dupe.naive')?.v ?? {}, within = (id, o) => o.t > (d.began(id) ?? 0) && o.t < (d.ended(id) ?? 0), smoothly = !d.ops.some((o) => o.c.includes(':') && within('rolling', o));
+    const naive = d.mark('dupe.naive')?.v ?? {}, within = (id, o) => o.t > (d.began(id) ?? 0) && o.t < (d.ended(id) ?? 0), tested = [['there are results of the load test (demo/voiceover/scale-results.json)', !!this.measured]], smoothly = !d.ops.some((o) => o.c.includes(':') && within('rolling', o));
     return {
       '01-01': one('deal', [[0, 0], ['Two players', 2], [1, 6]]), '01-02': one('deal', [[0, 7], ['Take the sword', 7.4], ['move the gold', 10.2], [1, 13]]),
       '01-03': one('crowd', [[0, 0], ['Servers crash', 5.2], [1, 11]]), '01-04': one('name', [[0, 0], ['trading and economy', 2.2], ['You add it', 7], [1, 14]]), '01-05': one('dive', [[0, 0], [1, 6]]),
@@ -244,7 +262,9 @@ export class Narrated {
       '12-01': one('rolling', [[0, 0], [1, 1.9]]), '12-02': one('rolling', [[0, 2], [1, 24.4]], { needs: [['rolling', ok('rolling') && smoothly]], after: 7 }),
       '13-01': one('who', undefined, { p: 'rook' }), '13-02': one('sellers', [[0, 0.3], ['one of them', 2.3], [1, 13.4]]), '13-03': one('sellers', [[0, 13.6], [1, 20.2]], { label: 'The payment is held', needs: [['sellers', ok('sellers')]] }), '13-04': one('sellers', [[0, 20.4], ['back to the first', 23.8], [1, 30.4]]), '13-05': one('sellers', [[0, 30.6], [1, 37.4]], { label: 'A flag, not a verdict' }),
       '14-01': one('stolen', [[0, 0.3], [1, 3]]), '14-02': one('stolen', [[0, 3.1], ['sells it to', 3.2], ['sells it on', 6.4], [1, 9.8]]), '14-03': one('stolen', [[0, 10], ['only undo', 14.6], ['So that is refused', 15.5], [1, 20.2]]), '14-04': one('stolen', [[0, 20.4], [1, 29.5]], { label: 'Newest first' }), '14-05': one('stolen', [[0, 31], [1, 38.4]], { spots: [[0, 'mira'], ['Tobin has', 'tobin'], ['And Greywake', 'isolde']], needs: [['stolen', ok('stolen')]] }),
-      '15-01': one('scale', [[0, 0], [1, 3.9]]), '15-02': one('scale', [[0, 4], [1, S - 0.2]], { after: 6 }), '15-03': one('measured', undefined, { label: 'What we measured, and where', needs: [['there are results of the load test (demo/voiceover/scale-results.json)', !!this.measured]] }), '15-04': one('worlds', [[0, 0], ['each world', 2.4], [1, 9]]),
+      '15-01': one('scale', [[0, 0], [1, 3.9]]), '15-02': one('scale', [[0, 4], [1, S - 0.2]], { after: 6, needs: tested }),
+      // The results stay a little after the line, then the long run follows without words.
+      '15-03': { shots: [{ scene: 'scale', keys: [[0, S - 0.1], [1, S + 5]] }, { at: 'We show', scene: 'measured', label: 'What we measured, and where' }, { at: 1.6, scene: 'endurance', keys: [[0, 0], [1, 11]] }], after: 16, needs: tested }, '15-04': one('worlds', [[0, 0], ['each world', 2.4], [1, 9]]),
       '16-01': one('zeros', undefined, { ring: true }), '16-02': one('tamper', [[0, 0.6], ['The database refuses', 4.8], [1, 9.4]], { label: 'Rewriting the ledger' }), '16-03': one('tamper', [[0, 10], [1, 10.6]]), '16-04': one('tamper', [[0, 10.6], ['jumps', 11.4], ['the audit', 14.5], [1, 19.6]], { ring: true, needs: [['tamper', ok('tamper')]] }), '16-05': one('tamper', [[0, 20], [1, 28.4]]),
       '17-01': one('audit', [[0, 0], [1, 6.6]]), '17-02': one('audit', [[0, 8.8], [1, 17.8]], { label: 'What players were told, against the database' }), '17-03': one('zeros', undefined, { p: 'end', needs: [['audit', ok('audit')]], after: 1.5 }),
       '18-01': one('dawn'), '18-02': one('quiet'), '18-03': one('command', [[0, 0], ['one command', 2.4], ['Run it', 6], [1, 14]]), '18-04': one('farewell', undefined, { after: 2 }),

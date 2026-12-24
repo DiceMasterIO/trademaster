@@ -77,14 +77,15 @@ impl PromoBuckets {
     }
 
     /// Redirects every credit among `postings` of one currency as [`Self::refund`] does.
+    ///
+    /// Credits follow the debits in the order of their accounts, soonest expiry first, because
+    /// their order decides which bucket keeps what is left after repaying debt.
     pub fn refund_all(&mut self, postings: Vec<CurrencyPosting>) -> Vec<CurrencyPosting> {
-        let mut redirected = Vec::with_capacity(postings.len());
-        for posting in postings {
-            if posting.delta > 0 {
-                redirected.append(&mut self.refund(&posting.account_key, posting.delta));
-            } else {
-                redirected.push(posting);
-            }
+        let (mut credits, mut redirected): (Vec<_>, Vec<_>) =
+            postings.into_iter().partition(|p| p.delta > 0);
+        credits.sort_by(|a, b| a.account_key.cmp(&b.account_key));
+        for credit in credits {
+            redirected.append(&mut self.refund(&credit.account_key, credit.delta));
         }
         redirected
     }

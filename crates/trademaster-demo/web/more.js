@@ -220,11 +220,23 @@ if (!film.voice) p.with(during(u, 4), () => { p.text('Also in the box, explained
 
   // ---------------------------------------------------------------- act three
   { const steps = (d.marks['scale.step'] ?? []).slice(-(d.proof('scale')?.v.steps.length ?? 4)).map((m) => m.v), each = 5, top = Math.max(1, ...steps.map((x) => x.rate)), end = 4 + steps.length * each, first = steps[0], last = steps.at(-1);
+    // The narrated film shows the bars of the separate load test. They appear while the servers of
+    // this run do, and say that they are not of this run.
+    const loadTest = (u) => {
+      const m = film.measured, x = 1104, w = 720, y = 330; if (u <= 4) return; const bars = m?.scaling ?? [], most = Math.max(1, ...bars.map((b) => b.calls_per_second)), step = (end - 4) / Math.max(1, bars.length), lead = Math.min(100, 400 / Math.max(1, bars.length)), foot = m ? p.wrap(m.settings, 24, w - 72) : [];
+      p.with(during(u, 4), () => {
+        p.slate(x, 190, w, 236 + bars.length * lead + foot.length * 32, 0.84); p.text('Load test: calls a second', x + 36, 244, 34, IVORY, { weight: 500 }); if (!m) { p.text('Not measured yet', x + 36, 330, 40, RED, { weight: 500 }); return; }
+        p.text(`${num(m.scaling_players)} players without any pause`, x + 36, 282, 27, DIM);
+        bars.forEach((b, i) => p.with(during(u, 4 + i * step), () => { const Y = y + 22 + i * lead, k = easeOut((u - 4 - i * step) / 1.8); p.text(`${b.pods} server${b.pods > 1 ? 's' : ''}`, x + 36, Y, 34, IVORY, { weight: 500 }); p.digits(num(Math.floor(b.calls_per_second * k)), x + w - 36, Y, 46, GOLD, { align: 'right' }); p.box(x + 36, Y + 16, (w - 72) * b.calls_per_second / most * k, 14, 3, GOLD); }));
+        const Y = y + 24 + bars.length * lead; p.line(x + 36, Y - 14, x + w - 36, Y - 14, 'rgba(239,232,218,.2)', 2); foot.forEach((l, i) => p.text(l, x + 36, Y + 24 + i * 32, 24, DIM)); p.text(`Measured on ${m.date}, not in the run behind.`, x + 36, Y + 28 + foot.length * 32, 24, DIM);
+      });
+    };
     list.push({
-      id: 'scale', dur: end + 9, time: (u) => { if (!first) return 0; if (u < 4) return first.from - (4 - u) * 400; const i = Math.min(steps.length - 1, Math.floor((u - 4) / each)); return Math.min(steps[i].from + (u - 4 - i * each) * Math.min(1000, (steps[i].to - steps[i].from) / each), last.to + 1000) + Math.max(0, u - end) * 60; },
-      cues: [[0.3, 'soft'], ...steps.map((x, i) => [4 + i * each, 'whoosh', 0.7]), ...steps.map((x, i) => [4 + i * each + 2, 'coin', 0.6]), [end + 0.5, 'chime', 0.7]], look: (u) => ({ stretch: 0.8, lamps: 0.8, dim: during(u, end) * 0.84, blur: during(u, end) }),
+      id: 'scale', dur: end + 9, time: (u) => { if (!first) return 0; if (u < 4) return first.from - (4 - u) * 400; const i = Math.min(steps.length - 1, Math.floor((u - 4) / each)); return Math.min(steps[i].from + (u - 4 - i * each) * Math.min(1000, (steps[i].to - steps[i].from) / each), last.to + 1000) + Math.max(0, u - end) * (film.voice ? 300 : 60); },
+      cues: [[0.3, 'soft'], ...steps.map((x, i) => [4 + i * each, 'whoosh', 0.7]), ...steps.map((x, i) => [4 + i * each + 2, 'coin', 0.6]), [end + 0.5, 'chime', 0.7]], look: (u) => film.voice ? { stretch: 0.8, lamps: 0.8, focus: { islands: 1 - 0.7 * during(u, end), lamps: 1 - 0.6 * during(u, end) } } : { stretch: 0.8, lamps: 0.8, dim: during(u, end) * 0.84, blur: during(u, end) },
       cam: [[0, [-13, 9, 29], [-5, 4.4, -3], 40], [4, [-8, 11, 32], [1, 4.4, -3], 40], [end, [6, 26, 48], [10.5, 3.4, 0], 40], [end + 9, [8, 27, 49], [10.5, 3.4, 0], 40]],
       type: (u, T) => { film.heading(u, [[0.3, 3.9, 'How far does it go?', `${num(d.setup?.players ?? 0)} players who never pause, on one server.`], [4, end - 0.1, 'More servers, more calls.'], [end, end + 10, 'The game servers multiply. The database is shared.', 'Sooner or later its disk or its locks are the limit.']]);
+        if (film.voice) { loadTest(u); if (u > end) s.labels(T, during(u, end + 0.3), { servers: false, size: 40 }); return; }
         const x = 1148, y = 316; if (u > 4) p.with(during(u, 4), () => p.slate(x - 44, y - 62, 720, steps.length * 112 + 74, 0.78)); if (u > 4) p.with(1, () => steps.forEach((q, i) => { const a = 4 + i * each; if (u < a) return; p.with(during(u, a), () => { const yy = y + i * 112, k = easeOut((u - a) / 2.2), now = k < 1 ? q.rate * k : q.rate; p.text(`${q.servers} server${q.servers > 1 ? 's' : ''}`, x, yy, 36, IVORY, { weight: 500 }); p.box(x, yy + 18, 640 * q.rate / top * k, 16, 3, GOLD); p.digits(num(now), x + 640, yy, 50, i === steps.length - 1 ? GOLD : IVORY, { align: 'right' }); }); }));
         if (u > 4) p.with(during(u, 5), () => p.text('calls answered per second, measured now', x, y + steps.length * 112 - 22, 27, DIM));
         p.with(during(u, end + 0.8), () => { p.para(`Measured on this machine: ${d.setup?.machine.replace(', shared by pods and database', '') ?? ''}, players, servers and database together. ${d.setup?.postgres ?? ''}.`, M, 400, 32, IVORY, 900); p.para('Your numbers will differ. The demo prints them for your machine.', M, 600, 32, DIM, 900); }); },

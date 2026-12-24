@@ -64,6 +64,7 @@ struct Ambush {
     /// How long the trade is to have been on its way: long enough that nobody can tell whether
     /// the database has carried it out.
     in_flight: Duration,
+    journals: PathBuf,
 }
 
 /// What the journals said so far.
@@ -302,6 +303,7 @@ impl Fleet {
                 slot,
                 pid,
                 in_flight: Duration::from_millis(24),
+                journals: self.journals.clone(),
             });
         }
         let mut server = self
@@ -381,19 +383,30 @@ impl Drop for Fleet {
 /// Kills the server if the trade `key` still has no answer, or waits for the next trade, for
 /// which it is quicker: on a fast machine trades are answered within a few milliseconds.
 fn strike(seen: &Mutex<Seen>, ambush: Ambush, key: &str) {
+    let signal = |name: &str| {
+        Command::new("kill")
+            .args([name, &ambush.pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
     std::thread::sleep(ambush.in_flight);
-    let mut seen = lock(seen);
-    if !seen.open.contains_key(key) {
-        seen.ambush = Some(Ambush {
-            in_flight: ambush.in_flight * 2 / 3,
-            ..ambush
-        });
-        return;
+    // The server is held still while its journal is read, or the answer could arrive between the
+    // look and the kill.
+    if lock(seen).open.contains_key(key) && signal("-STOP") {
+        let open = journal::unanswered(&ambush.journals, ambush.slot).unwrap_or_default();
+        if open.iter().any(|(k, _)| k == key) {
+            // Locked until it is noted, because the end of the process is waited for elsewhere.
+            let mut seen = lock(seen);
+            let at = unix_us();
+            seen.struck = signal("-KILL").then_some(at);
+            return;
+        }
+        signal("-CONT");
     }
-    let done = Command::new("kill")
-        .args(["-KILL", &ambush.pid.to_string()])
-        .status();
-    seen.struck = done.is_ok_and(|s| s.success()).then(unix_us);
+    lock(seen).ambush = Some(Ambush {
+        in_flight: ambush.in_flight * 2 / 3,
+        ..ambush
+    });
 }
 
 /// Follows every journal and turns its lines into log entries.
