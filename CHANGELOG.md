@@ -14,7 +14,7 @@ Contains breaking changes, so it is meant to be released as 2.0.0.
 Upgrading needs every old process stopped first; see "Upgrading from 1.0.0" in the README.
 
 Database and behaviour:
-- Ids that begin or end with whitespace are refused. They were trimmed, which made one owner of two different ids. Ids that 1.0.0 stored that way, which it did for requests given as JSON, are read without the whitespace, as before.
+- Ids that begin or end with whitespace are refused. They were trimmed, which made one owner of two different ids. Ids that 1.0.0 stored that way, which it did for requests given as JSON, are read without the whitespace, as before. The upgrade stops before it changes anything if money or items are held under such an account, character, currency, or realm.
 - The schema moves from version 2 to 7. Older binaries must not run against it, and writes are blocked while it migrates. Stop risk workers too: an old one would restart from the beginning of the outbox.
 - Currency account keys escape `%`, `:` and a character named `_`. Read old ledger keys through `currency_account_key_aliases`.
 - `rollback_tx` refuses, in every executing mode, transactions it cannot reverse completely: bids, trade deposits, listings, splits, burns, crafts recorded before schema 4, transactions with archived records, and others. Before, it negated their ledger rows or reported success without effect. `Strict` also refuses a debit below zero on accounts that already allow debt.

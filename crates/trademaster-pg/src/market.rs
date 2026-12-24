@@ -95,7 +95,11 @@ impl PgEconomy {
         let (Some(account), None) = (account, erased_at) else {
             return Ok(QuarantineOutcome::ErasedAccount);
         };
-        let account = AccountId::from_stored(account)?;
+        // One with surrounding whitespace, which only 1.0.0 could store, can no longer act. Leaving
+        // the whitespace out would freeze another player.
+        let Ok(account) = AccountId::new(account) else {
+            return Ok(QuarantineOutcome::UnknownAccount);
+        };
         let inserted = stmt::query(&self.sql(
             "INSERT INTO {{S}}.quarantined_accounts (realm_id, account_id, reason, quarantined_at) \
              VALUES ($1, $2, $3, $4) ON CONFLICT (realm_id, account_id) DO NOTHING",

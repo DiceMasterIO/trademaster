@@ -798,6 +798,13 @@ does the same for other programs. `outbox-consumers` shows the resulting backlog
    - `account ids in live tables have no identity`: see step 5.
    - `account ids starting with "erased:" are reserved` (error): rename those
      accounts, then migrate again.
+   - `money or items are held under ids that begin or end with whitespace`
+     (error, before anything was changed): this release refuses such ids. For an
+     account, choose an id nobody else has and set it in
+     `subject_identities.external_account_id` and `item_instances.account_id`; the
+     wallet follows. For a character, currency, or realm, start the old release
+     again and move the money and items to an id without the whitespace. Let open
+     trades and auctions of such accounts end there too. Then migrate again.
 5. **Run erasure again** (`anonymize`) for every player erased before the
    upgrade, and before any worker, sweep, or server starts: a sweep would
    register the old id again. Earlier releases left their ids in items, trades,

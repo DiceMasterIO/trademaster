@@ -2169,7 +2169,7 @@ pub(crate) fn decode_item_row(row: &sqlx::postgres::PgRow) -> TxResult<ItemInsta
     let lock = match (lock_kind_opt, lock_ref_opt) {
         (Some(k), Some(r)) => Some(ItemLock {
             kind: LockKind::parse_db_str(&k)?,
-            lock_ref: LockRef::new(r)?,
+            lock_ref: LockRef::from_stored(r)?,
             expires_at: lock_exp_opt,
         }),
         _ => None,

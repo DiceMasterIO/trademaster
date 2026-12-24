@@ -522,6 +522,54 @@ async fn populated_v3_schema_upgrades_with_totals_of_detached_weeks_and_erased_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn upgrade_stops_when_something_is_held_under_an_id_with_surrounding_whitespace() {
+    let url = require_db!();
+    let econ = connect(&url, config("padown")).await;
+    run_migrations_up_to(econ.pool(), econ.config(), 2)
+        .await
+        .unwrap();
+    // Two players, " bob" with money and "bob" without. Whitespace inside an id is fine.
+    exec(
+        &econ,
+        "INSERT INTO {{S}}.subject_identities VALUES \
+             ('00000000-0000-4000-8000-000000000001', 'eu', ' bob', NULL, now()), \
+             ('00000000-0000-4000-8000-000000000002', 'eu', 'bob', NULL, now()), \
+             ('00000000-0000-4000-8000-000000000003', 'eu', 'big bob', NULL, now()); \
+         INSERT INTO {{S}}.currency_accounts (account_key, realm_id, account_id, currency_id, bucket, balance) \
+             SELECT 'player:eu:' || subject_id || ':_:gold:free:none', 'eu', subject_id, 'gold', 'free', \
+                    CASE external_account_id WHEN 'bob' THEN 0 ELSE 95 END FROM {{S}}.subject_identities; \
+         INSERT INTO {{S}}.item_instances (instance_id, realm_id, template_id, account_id, container_id, quantity, binding_policy) \
+             VALUES (gen_random_uuid(), 'eu', 'sword', E'eve\\u00a0', 'bag ', 1, 'unbound'); \
+         INSERT INTO {{S}}.trade_sessions (trade_id, realm_id, status, expires_at, created_at, initiator_account_id, counterparty_account_id) \
+             VALUES (gen_random_uuid(), 'eu', 'open', now() + INTERVAL '1 hour', now(), 'bob', 'dan ')",
+    )
+    .await
+    .unwrap();
+    let err = econ.migrate().await.unwrap_err().to_string();
+    assert!(
+        err.contains("95 of currency 'gold'") && err.contains("' bob'"),
+        "{err}"
+    );
+    assert!(err.contains("'eve") && err.contains("'dan '"), "{err}");
+    assert!(!err.contains("big bob"), "{err}");
+    let newest = "SELECT max(version)::BIGINT FROM {{S}}.schema_migrations";
+    assert_eq!(count(&econ, newest).await, 2);
+
+    exec(
+        &econ,
+        "UPDATE {{S}}.subject_identities SET external_account_id = 'bob-2' WHERE external_account_id = ' bob'; \
+         UPDATE {{S}}.item_instances SET account_id = 'eve'; \
+         UPDATE {{S}}.trade_sessions SET status = 'cancelled'",
+    )
+    .await
+    .unwrap();
+    econ.migrate().await.unwrap();
+    assert_eq!(balance(&econ, "bob-2").await, 95);
+    assert_eq!(balance(&econ, "bob").await, 0);
+    drop_schema(&econ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn upgrade_refuses_accounts_under_the_reserved_prefix() {
     let url = require_db!();
     let econ = connect(&url, config("resv")).await;

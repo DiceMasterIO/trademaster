@@ -102,7 +102,8 @@ one run of 60 s each after 45 s of warm-up:
 The goal is 250 ms at p99, so 20,000 is what this machine serves well. At 40,000 nothing was
 lost, but the risk consumer fell 282,000 events behind, so it could not go on like that.
 
-**3,000 players**, 4 pods, jobs on every pod, 60 s, all runs:
+**3,000 players**, 4 pods, jobs on every pod, 60 s. The part ran twice, with three and then
+two repetitions; these are all runs:
 
 | Setting | Runs | Calls per second | p99 |
 | --- | --- | --- | --- |
@@ -133,7 +134,8 @@ not help. Payments between random players reached 4,389 per second.
 
 **Endurance.** 35 minutes, 3,000 players, 4 pods: 21 pods killed, all connections closed 13
 times, terminated 9 times, and silenced 6 times, 5 rolling updates, and the database
-restarted 3 times and killed twice. 452,649 confirmed calls, no difference in the audit.
+restarted 3 times and killed twice. 452,649 confirmed changes among
+930,000 calls, no difference in the audit.
 The longest time without any answer was 14 s. p50 was 1.2 ms and p99, with the outages in
 it, 4.7 s. Pods stayed at 30 MB of memory, though none of them lived for the whole run.
 
@@ -169,8 +171,7 @@ it, 4.7 s. Pods stayed at 30 MB of memory, though none of them lived for the who
   between them, no replica, and no failover was tested.
 - The endurance run was made before the change to pruning in the table above; the other
   tables, except the steady rates, the hot account, and nine of the 15 runs with 3,000
-  players,
-  after it.
+  players, after it.
 - 35 minutes say little about memory growth or bloat over weeks.
 - Runs are short and start with an almost empty database.
 - PgBouncer itself was not in the path; only its mode (`unnamed statements`) was used.

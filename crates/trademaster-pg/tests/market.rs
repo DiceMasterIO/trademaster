@@ -650,6 +650,19 @@ async fn what_an_earlier_release_stored_with_padded_ids_can_still_be_sold_and_re
     assert_eq!(mint().await.unwrap().instance_id, item.instance_id);
     let read = w.econ.player().get_item(&realm(), item.instance_id).await;
     assert_eq!(read.unwrap().unwrap().container_id, bag());
+
+    let locked = crate::common::mint(&w.econ, "seller").await.instance_id;
+    exec(
+        &w.econ,
+        &format!(
+            "UPDATE {{{{S}}}}.item_instances SET lock_kind = 'mail', lock_ref = ' mail-1' \
+             WHERE instance_id = '{locked}'"
+        ),
+    )
+    .await
+    .unwrap();
+    let read = w.econ.player().get_item(&realm(), locked).await.unwrap();
+    assert_eq!(read.unwrap().lock.unwrap().lock_ref.as_str(), "mail-1");
     w.clock.advance(Duration::days(2));
     assert!(w.econ.sweeper().sweep_all(10).await.is_ok());
     let escrow = "SELECT COALESCE(sum(balance), 0)::BIGINT FROM {{S}}.currency_accounts WHERE account_id = 'escrow'";
