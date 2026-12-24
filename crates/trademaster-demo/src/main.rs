@@ -94,7 +94,8 @@ struct CaptureArgs {
     /// Log to write.
     #[arg(long)]
     out: PathBuf,
-    /// Chapters to play, in this order; all by default. Some build on earlier ones.
+    /// Chapters to play, in this order; all by default. One that goes on from
+    /// another runs that first.
     #[arg(long, value_delimiter = ',')]
     chapters: Vec<String>,
     /// Seconds of ordinary life before the first chapter ends, as background for act one.

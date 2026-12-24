@@ -53,9 +53,57 @@ impl World {
         ensure_ok(ok, chapter, &facts)
     }
 
-    /// Runs one chapter by name. The audit needs everything the players were told, and stops
-    /// the world, so it comes last.
+    /// Runs one chapter by name, and before it those it goes on from, if they are still missing.
+    /// The audit needs everything the players were told, and stops the world, so it comes last.
     pub async fn chapter(
+        &mut self,
+        name: &str,
+        db: &mut Database,
+        model: &mut Option<Model>,
+    ) -> Result<()> {
+        loop {
+            let mut next = name;
+            while let Some(first) = self.missing_before(next).await? {
+                next = first;
+            }
+            self.play(next, db, model).await?;
+            // Looked at again each time, because only now it shows what else is missing.
+            if next == name {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The chapter whose outcome `name` starts from and does not find.
+    async fn missing_before(&self, name: &str) -> Result<Option<&'static str>> {
+        if name == "day" {
+            return Ok(None);
+        }
+        let Ok(sword) = self.greywake() else {
+            return Ok(Some("day"));
+        };
+        Ok(match name {
+            "dupe" if self.owner(sword).await?.as_str() != "isolde" => Some("day"),
+            // The thief is whoever got the sword in the attack.
+            "stolen" if !CROOKS.contains(&self.owner(sword).await?.as_str()) => Some("dupe"),
+            "tamper" if self.magpie().await?.is_none() => Some("sellers"),
+            _ => None,
+        })
+    }
+
+    /// Whose wallet is tampered with: the buyer among the gold sellers.
+    async fn magpie(&self) -> Result<Option<uuid::Uuid>> {
+        Ok(stmt::query_scalar(&format!(
+            "SELECT subject_id FROM {}.subject_identities \
+             WHERE realm_id = $1 AND external_account_id = 'magpie'",
+            self.schema
+        ))
+        .bind(WORLD)
+        .fetch_optional(&self.raw)
+        .await?)
+    }
+
+    async fn play(
         &mut self,
         name: &str,
         db: &mut Database,
@@ -525,7 +573,7 @@ impl World {
         let thief = self.owner(sword).await?;
         ensure!(
             CROOKS.contains(&thief.as_str()),
-            "the sword belongs to {thief}; run the chapter `dupe` first"
+            "the sword belongs to {thief}"
         );
         self.fund("tobin", "gold", CurrencyBucket::Free, 900)
             .await?;
@@ -668,15 +716,7 @@ impl World {
             "error": refusal.replace(&format!("{}.", self.schema), "") }),
         );
         self.beat(1.0).await;
-        let subject: uuid::Uuid = stmt::query_scalar(&format!(
-            "SELECT subject_id FROM {}.subject_identities \
-             WHERE realm_id = $1 AND external_account_id = 'magpie'",
-            self.schema
-        ))
-        .bind(WORLD)
-        .fetch_one(&self.raw)
-        .await
-        .context("run the chapter `sellers` first")?;
+        let subject = self.magpie().await?.context("there is no Magpie")?;
         let (pool, subject) = (&self.raw, &subject);
         let add = |amount: i64| {
             let sql = format!(

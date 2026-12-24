@@ -99,3 +99,37 @@ fn every_chapter_holds() {
         assert_eq!(number("audit", nothing), 0.0);
     }
 }
+
+/// On the page, people click whatever sounds best first.
+#[test]
+fn a_chapter_runs_what_it_goes_on_from_first() {
+    if !docker_works() {
+        assert!(std::env::var("CI").is_err(), "Docker must work in CI");
+        eprintln!("skipped: Docker does not work here");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("tm-demo-order-{}.jsonl", std::process::id()));
+    let status = Command::new(env!("CARGO_BIN_EXE_trademaster-demo"))
+        .args([
+            "capture",
+            "--players=60",
+            "--servers=2",
+            "--rounds=60",
+            "--pace=0.12",
+            "--chapters=stolen,tamper,dupe",
+        ])
+        .arg(format!("--out={}", path.display()))
+        .status()
+        .unwrap();
+    assert!(status.success(), "the run failed: {status}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let begun: Vec<String> = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["k"] == "chapter" && e["st"] == "begin")
+        .map(|e| e["id"].as_str().unwrap().to_string())
+        .collect();
+    let expected = ["day", "dupe", "stolen", "sellers", "tamper", "dupe"];
+    assert_eq!(begun, expected);
+}
