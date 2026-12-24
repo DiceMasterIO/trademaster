@@ -460,7 +460,7 @@ impl PgEconomy {
         {
             times.push(row.try_get("occurred_at")?);
             ledger.push(RollbackLeg {
-                currency_id: CurrencyId::new(row.try_get::<String, _>("currency_id")?)?,
+                currency_id: CurrencyId::from_stored(row.try_get::<String, _>("currency_id")?)?,
                 posting: CurrencyPosting {
                     account_key: row.try_get("account_key")?,
                     delta: row.try_get("delta")?,
@@ -708,7 +708,7 @@ impl PgEconomy {
             if let (Some(external), None) = (external, anonymized) {
                 accounts.insert(
                     SubjectId::from_uuid(row.try_get("subject_id")?),
-                    AccountId::new(external)?,
+                    AccountId::from_stored(external)?,
                 );
             }
         }
@@ -905,7 +905,7 @@ impl PgEconomy {
         .await?
         {
             owners.insert(
-                AccountId::new(row.try_get::<String, _>("external_account_id")?)?,
+                AccountId::from_stored(row.try_get::<String, _>("external_account_id")?)?,
                 SubjectId::from_uuid(row.try_get("subject_id")?),
             );
         }

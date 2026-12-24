@@ -131,8 +131,15 @@ pub async fn run_migrations_up_to(
     config: &PgConfig,
     max_version: i32,
 ) -> Result<()> {
-    let engine = PgEconomy::from_pool(pool.clone(), config.clone())?;
+    migrate_with(
+        &PgEconomy::from_pool(pool.clone(), config.clone())?,
+        max_version,
+    )
+    .await
+}
 
+/// Like [`run_migrations_up_to`], over the pool of `engine`.
+pub(crate) async fn migrate_with(engine: &PgEconomy, max_version: i32) -> Result<()> {
     let mut applied = engine
         .execute_with_retries(|_| async {
             let (mut tx, _) = engine.begin_maintenance_read_tx().await?;

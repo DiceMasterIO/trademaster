@@ -418,8 +418,8 @@ impl SweeperOps<'_> {
         let tx_id = TxId::new_v7(now);
         for row in &rows {
             let instance_id = InstanceId::from_uuid(row.try_get("instance_id")?);
-            let realm_id = RealmId::new(row.try_get::<String, _>("realm_id")?)?;
-            let account_id = AccountId::new(row.try_get::<String, _>("account_id")?)?;
+            let realm_id = RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?;
+            let account_id = AccountId::from_stored(row.try_get::<String, _>("account_id")?)?;
             let old_kind: Option<String> = row.try_get("lock_kind")?;
             let old_ref: Option<String> = row.try_get("lock_ref")?;
             let old_exp: Option<DateTime<Utc>> = row.try_get("lock_expires_at")?;
@@ -558,7 +558,7 @@ impl SweeperOps<'_> {
         let engine = self.engine;
         let (mut tx, _) = engine.begin_tx().await?;
         if matches!(step, SweepStep::Auctions | SweepStep::Payouts) {
-            let realm_id = RealmId::new(&row.realm_id)?;
+            let realm_id = RealmId::from_stored(&row.realm_id)?;
             if !engine
                 .try_pass_gate_in_tx(&mut tx, &realm_id, MarketGate::Auctions)
                 .await?
@@ -715,7 +715,7 @@ impl SweeperOps<'_> {
             error = %error,
             "sweep could not complete a row; it will be retried"
         );
-        if let Ok(realm_id) = RealmId::new(&row.realm_id) {
+        if let Ok(realm_id) = RealmId::from_stored(&row.realm_id) {
             self.engine
                 .log_rejection(
                     &realm_id,

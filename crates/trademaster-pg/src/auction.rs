@@ -159,7 +159,7 @@ impl PgEconomy {
         row: &sqlx::postgres::PgRow,
     ) -> TxResult<AuctionListing> {
         let listing_id = ListingId::from_uuid(row.try_get("listing_id")?);
-        let realm_id = RealmId::new(row.try_get::<String, _>("realm_id")?)?;
+        let realm_id = RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?;
         let seller_char: Option<String> = row.try_get("seller_character_id")?;
         let bidder_acc: Option<String> = row.try_get("highest_bidder_account_id")?;
         let bidder_char: Option<String> = row.try_get("highest_bidder_character_id")?;
@@ -192,14 +192,16 @@ impl PgEconomy {
         Ok(AuctionListing {
             listing_id,
             realm_id,
-            seller_account_id: AccountId::new(row.try_get::<String, _>("seller_account_id")?)?,
-            seller_character_id: seller_char.map(CharacterId::new).transpose()?,
+            seller_account_id: AccountId::from_stored(
+                row.try_get::<String, _>("seller_account_id")?,
+            )?,
+            seller_character_id: seller_char.map(CharacterId::from_stored).transpose()?,
             instance_id: InstanceId::from_uuid(row.try_get("instance_id")?),
-            template_id: TemplateId::new(row.try_get::<String, _>("template_id")?)?,
+            template_id: TemplateId::from_stored(row.try_get::<String, _>("template_id")?)?,
             valuation_bucket: row.try_get("valuation_bucket")?,
             quantity: row.try_get("quantity")?,
             metadata: row.try_get("metadata")?,
-            currency_id: CurrencyId::new(row.try_get::<String, _>("currency_id")?)?,
+            currency_id: CurrencyId::from_stored(row.try_get::<String, _>("currency_id")?)?,
             starting_bid: row.try_get("starting_bid")?,
             min_increment: row.try_get("min_increment")?,
             buyout_price: row.try_get("buyout_price")?,
@@ -207,9 +209,11 @@ impl PgEconomy {
             deposit_escrow_legs: deposit_legs,
             tax_bps: row.try_get("tax_bps")?,
             extend_on_late_bid_secs: row.try_get("extend_on_late_bid_secs")?,
-            highest_bidder_account_id: bidder_acc.map(AccountId::new).transpose()?,
-            highest_bidder_character_id: bidder_char.map(CharacterId::new).transpose()?,
-            highest_bidder_receive_container: bidder_recv.map(ContainerId::new).transpose()?,
+            highest_bidder_account_id: bidder_acc.map(AccountId::from_stored).transpose()?,
+            highest_bidder_character_id: bidder_char.map(CharacterId::from_stored).transpose()?,
+            highest_bidder_receive_container: bidder_recv
+                .map(ContainerId::from_stored)
+                .transpose()?,
             highest_bid: row.try_get("highest_bid")?,
             bid_escrow_legs: bid_legs,
             status: AuctionStatus::from_str(&row.try_get::<String, _>("status")?)?,
@@ -2389,16 +2393,16 @@ impl PlayerOps<'_> {
         for r in rows {
             out.push(AuctionSearchRow {
                 listing_id: ListingId::from_uuid(r.try_get("listing_id").map_err(map_sqlx_error)?),
-                realm_id: RealmId::new(
+                realm_id: RealmId::from_stored(
                     r.try_get::<String, _>("realm_id").map_err(map_sqlx_error)?,
                 )?,
-                template_id: TemplateId::new(
+                template_id: TemplateId::from_stored(
                     r.try_get::<String, _>("template_id")
                         .map_err(map_sqlx_error)?,
                 )?,
                 valuation_bucket: r.try_get("valuation_bucket").map_err(map_sqlx_error)?,
                 quantity: r.try_get("quantity").map_err(map_sqlx_error)?,
-                currency_id: CurrencyId::new(
+                currency_id: CurrencyId::from_stored(
                     r.try_get::<String, _>("currency_id")
                         .map_err(map_sqlx_error)?,
                 )?,

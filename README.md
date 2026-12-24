@@ -348,8 +348,9 @@ purpose.
 `trade_sessions`, `auction_listings`, `item_instances`, `currency_accounts`,
 then striped system sinks, sorted ascending by primary key. Player identities are
 locked after the rows that name them. Serialization
-failures (`40001`) and deadlocks (`40P01`) are retried with bounded jittered
-backoff, and transactions set `lock_timeout` and `statement_timeout`.
+failures (`40001`), deadlocks (`40P01`), and a full lock table (`53200`) are
+retried with bounded jittered backoff, and transactions set `lock_timeout` and
+`statement_timeout`.
 
 **History is append-only in PostgreSQL.** `ledger_entries` and
 `economy_event_log` reject `UPDATE`, `DELETE` and `TRUNCATE`, on the parents and

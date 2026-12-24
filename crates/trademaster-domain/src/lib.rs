@@ -41,6 +41,8 @@ pub use events::{
     RollbackSupport, TimelineEntry, auction_event_snapshot, item_event_snapshot,
     trade_event_snapshot,
 };
+#[doc(hidden)]
+pub use ids::reading_stored;
 pub use ids::{
     AccountId, CharacterId, ContainerId, CorrelationId, CurrencyId, EntryId, EventId, FlagId,
     IdempotencyKey, InstanceId, ListingId, LockRef, OperatorId, PreparedTokenId, ProviderTxId,

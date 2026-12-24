@@ -279,8 +279,8 @@ impl AdminOps<'_> {
                     let subject_id = SubjectId::from_uuid(row.try_get("subject_id")?);
                     let ext_account: Option<String> = row.try_get("account_id")?;
                     let char_opt: Option<String> = row.try_get("character_id")?;
-                    let character_id = char_opt.map(CharacterId::new).transpose()?;
-                    let currency_id = CurrencyId::new(row.try_get::<String, _>("currency_id")?)?;
+                    let character_id = char_opt.map(CharacterId::from_stored).transpose()?;
+                    let currency_id = CurrencyId::from_stored(row.try_get::<String, _>("currency_id")?)?;
                     let bucket = CurrencyBucket::from_str(&row.try_get::<String, _>("bucket")?)?;
                     let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
                     let amount: i64 = row.try_get("amount")?;

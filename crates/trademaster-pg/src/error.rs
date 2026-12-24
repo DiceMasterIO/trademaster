@@ -74,7 +74,8 @@ pub fn is_connection_lost(err: &sqlx::Error) -> bool {
 
 /// Converts a [`sqlx::Error`] into an [`EconomyError`].
 ///
-/// Contention (lock or statement timeout, serialization failure, deadlock, pool exhaustion)
+/// Contention (lock or statement timeout, serialization failure, deadlock, no room for
+/// locks, pool exhaustion)
 /// becomes [`EconomyError::Busy`]; the transaction was rolled back and may be retried. So does
 /// losing the connection, see [`is_connection_lost`].
 pub fn map_sqlx_error(err: sqlx::Error) -> EconomyError {
@@ -93,7 +94,7 @@ pub fn map_sqlx_error(err: sqlx::Error) -> EconomyError {
                     available: 0,
                 };
             }
-            Some("55P03" | "57014" | "40001" | "40P01") => {
+            Some("55P03" | "57014" | "40001" | "40P01" | "53200") => {
                 return EconomyError::Busy {
                     message: err.to_string(),
                 };

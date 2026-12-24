@@ -95,7 +95,7 @@ impl PgEconomy {
         let (Some(account), None) = (account, erased_at) else {
             return Ok(QuarantineOutcome::ErasedAccount);
         };
-        let account = AccountId::new(account)?;
+        let account = AccountId::from_stored(account)?;
         let inserted = stmt::query(&self.sql(
             "INSERT INTO {{S}}.quarantined_accounts (realm_id, account_id, reason, quarantined_at) \
              VALUES ($1, $2, $3, $4) ON CONFLICT (realm_id, account_id) DO NOTHING",

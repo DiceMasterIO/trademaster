@@ -32,7 +32,7 @@ use trademaster_domain::{
     SubjectId, TemplateId, TemplateRule, TradeId, TradeSession, TradeSide, TradeStatus, TxId,
     account_key_expiry, canonical_request_hash, checked_add_i64, escrow_trade_account_key,
     parse_player_currency_account_key, player_currency_account_key, proceeds_expiry, promo_wallet,
-    saturating_deadline, token_already_used, validate_balanced_postings,
+    reading_stored, saturating_deadline, token_already_used, validate_balanced_postings,
 };
 use uuid::Uuid;
 
@@ -762,10 +762,11 @@ impl PgEconomy {
                 message: "completed idempotency row missing response_json".to_string(),
             })?;
 
-        let decoded: T =
-            serde_json::from_value(response_json).map_err(|e| EconomyError::Internal {
+        let decoded: T = reading_stored(|| serde_json::from_value(response_json)).map_err(|e| {
+            EconomyError::Internal {
                 message: format!("failed to decode cached idempotency response: {e}"),
-            })?;
+            }
+        })?;
         Ok(ControlFlow::Break(decoded))
     }
 
@@ -1233,25 +1234,26 @@ impl PgEconomy {
         row: &sqlx::postgres::PgRow,
     ) -> TxResult<TradeSession> {
         let trade_id = TradeId::from_uuid(row.try_get("trade_id")?);
-        let realm_id = RealmId::new(row.try_get::<String, _>("realm_id")?)?;
+        let realm_id = RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?;
         let status = TradeStatus::from_str(&row.try_get::<String, _>("status")?)?;
         let init_char: Option<String> = row.try_get("initiator_character_id")?;
         let other_char: Option<String> = row.try_get("counterparty_character_id")?;
-        let init_recv = ContainerId::new(row.try_get::<String, _>("initiator_receive_container")?)?;
+        let init_recv =
+            ContainerId::from_stored(row.try_get::<String, _>("initiator_receive_container")?)?;
         let other_recv =
-            ContainerId::new(row.try_get::<String, _>("counterparty_receive_container")?)?;
+            ContainerId::from_stored(row.try_get::<String, _>("counterparty_receive_container")?)?;
 
         let mut initiator = TradeSide::new(
-            AccountId::new(row.try_get::<String, _>("initiator_account_id")?)?,
-            init_char.map(CharacterId::new).transpose()?,
+            AccountId::from_stored(row.try_get::<String, _>("initiator_account_id")?)?,
+            init_char.map(CharacterId::from_stored).transpose()?,
             init_recv,
         );
         initiator.confirmed = row.try_get("initiator_confirmed")?;
         initiator.engaged = true;
 
         let mut counterparty = TradeSide::new(
-            AccountId::new(row.try_get::<String, _>("counterparty_account_id")?)?,
-            other_char.map(CharacterId::new).transpose()?,
+            AccountId::from_stored(row.try_get::<String, _>("counterparty_account_id")?)?,
+            other_char.map(CharacterId::from_stored).transpose()?,
             other_recv,
         );
         counterparty.confirmed = row.try_get("counterparty_confirmed")?;
@@ -1283,7 +1285,7 @@ impl PgEconomy {
             .await?
         {
             let side: String = r.try_get("side")?;
-            let cur = CurrencyId::new(r.try_get::<String, _>("currency_id")?)?;
+            let cur = CurrencyId::from_stored(r.try_get::<String, _>("currency_id")?)?;
             let amt: i64 = r.try_get("amount")?;
             if side == "initiator" {
                 initiator.currency_offers.insert(cur, amt);
@@ -1304,7 +1306,7 @@ impl PgEconomy {
             .await?
         {
             let side: String = r.try_get("side")?;
-            let cur = CurrencyId::new(r.try_get::<String, _>("currency_id")?)?;
+            let cur = CurrencyId::from_stored(r.try_get::<String, _>("currency_id")?)?;
             let leg = EscrowCurrencyLeg {
                 source_account_key: r.try_get("source_account_key")?,
                 bucket: CurrencyBucket::from_str(&r.try_get::<String, _>("bucket")?)?,
@@ -2175,11 +2177,11 @@ pub(crate) fn decode_item_row(row: &sqlx::postgres::PgRow) -> TxResult<ItemInsta
     let char_opt: Option<String> = row.try_get("character_id")?;
     Ok(ItemInstance {
         instance_id: InstanceId::from_uuid(row.try_get("instance_id")?),
-        realm_id: RealmId::new(row.try_get::<String, _>("realm_id")?)?,
-        template_id: TemplateId::new(row.try_get::<String, _>("template_id")?)?,
-        account_id: AccountId::new(row.try_get::<String, _>("account_id")?)?,
-        character_id: char_opt.map(CharacterId::new).transpose()?,
-        container_id: ContainerId::new(row.try_get::<String, _>("container_id")?)?,
+        realm_id: RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?,
+        template_id: TemplateId::from_stored(row.try_get::<String, _>("template_id")?)?,
+        account_id: AccountId::from_stored(row.try_get::<String, _>("account_id")?)?,
+        character_id: char_opt.map(CharacterId::from_stored).transpose()?,
+        container_id: ContainerId::from_stored(row.try_get::<String, _>("container_id")?)?,
         quantity: row.try_get("quantity")?,
         binding_policy: BindingPolicy::from_str(&row.try_get::<String, _>("binding_policy")?)?,
         lock,
@@ -2192,10 +2194,10 @@ pub(crate) fn decode_currency_row(row: &sqlx::postgres::PgRow) -> TxResult<Curre
     let char_opt: Option<String> = row.try_get("character_id")?;
     Ok(CurrencyAccount {
         account_key: row.try_get("account_key")?,
-        realm_id: RealmId::new(row.try_get::<String, _>("realm_id")?)?,
-        account_id: AccountId::new(row.try_get::<String, _>("account_id")?)?,
-        character_id: char_opt.map(CharacterId::new).transpose()?,
-        currency_id: CurrencyId::new(row.try_get::<String, _>("currency_id")?)?,
+        realm_id: RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?,
+        account_id: AccountId::from_stored(row.try_get::<String, _>("account_id")?)?,
+        character_id: char_opt.map(CharacterId::from_stored).transpose()?,
+        currency_id: CurrencyId::from_stored(row.try_get::<String, _>("currency_id")?)?,
         bucket: CurrencyBucket::from_str(&row.try_get::<String, _>("bucket")?)?,
         expires_at: row.try_get("expires_at")?,
         balance: row.try_get("balance")?,

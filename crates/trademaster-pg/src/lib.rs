@@ -147,7 +147,7 @@ impl PgEconomy {
     ///
     /// See [`migrate::run_migrations`] for locking behaviour and errors.
     pub async fn migrate(&self) -> Result<()> {
-        migrate::run_migrations(&self.pool, &self.config).await
+        migrate::migrate_with(self, i32::MAX).await
     }
 
     async fn token_signer(&self) -> Result<&TokenSigner> {

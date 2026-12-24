@@ -967,13 +967,13 @@ pub fn parse_player_currency_account_key(key: &str) -> Result<PlayerAccountKey> 
     };
     let text = |raw: &str| unescape_key_component(raw).ok_or_else(invalid);
     Ok(PlayerAccountKey {
-        realm_id: RealmId::new(text(realm)?)?,
+        realm_id: RealmId::from_stored(text(realm)?)?,
         owner_key: text(owner)?,
         character_id: match *character {
             "_" => None,
-            c => Some(CharacterId::new(text(c)?)?),
+            c => Some(CharacterId::from_stored(text(c)?)?),
         },
-        currency_id: CurrencyId::new(text(currency)?)?,
+        currency_id: CurrencyId::from_stored(text(currency)?)?,
         bucket: bucket.parse()?,
         expires_at_ms: match *expiry {
             "none" => None,

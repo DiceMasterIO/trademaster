@@ -585,7 +585,7 @@ pub fn decode_event(row: &sqlx::postgres::PgRow) -> TxResult<OutboxEvent> {
         outbox_id: EventId::from_uuid(row.try_get("outbox_id")?),
         schema_version: row.try_get("schema_version")?,
         occurred_at: row.try_get("occurred_at")?,
-        realm_id: RealmId::new(row.try_get::<String, _>("realm_id")?)?,
+        realm_id: RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?,
         event_type: EventType::from_str(&row.try_get::<String, _>("event_type")?)?,
         aggregate_type: EntityType::from_str(&row.try_get::<String, _>("aggregate_type")?)?,
         aggregate_id: row.try_get("aggregate_id")?,

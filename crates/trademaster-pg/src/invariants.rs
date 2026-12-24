@@ -572,11 +572,13 @@ fn instance(row: &PgRow, column: &str) -> TxResult<InstanceId> {
 }
 
 fn realm(row: &PgRow) -> TxResult<RealmId> {
-    Ok(RealmId::new(row.try_get::<String, _>("realm_id")?)?)
+    Ok(RealmId::from_stored(row.try_get::<String, _>("realm_id")?)?)
 }
 
 fn currency(row: &PgRow) -> TxResult<CurrencyId> {
-    Ok(CurrencyId::new(row.try_get::<String, _>("currency_id")?)?)
+    Ok(CurrencyId::from_stored(
+        row.try_get::<String, _>("currency_id")?,
+    )?)
 }
 
 /// Decodes a `NUMERIC` selected as text.

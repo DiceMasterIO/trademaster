@@ -173,9 +173,9 @@ fn parse_sale(event: &OutboxEvent, after: &Value) -> Result<Sale> {
             .map_err(|_| malformed("aggregate_id"))?,
         seller: uuid(after, "seller_subject_id")?,
         buyer: uuid(after, "buyer_subject_id")?,
-        template_id: TemplateId::new(text(after, "template_id")?)?,
+        template_id: TemplateId::from_stored(text(after, "template_id")?)?,
         valuation_bucket: bucket(after),
-        currency_id: CurrencyId::new(text(after, "currency_id")?)?,
+        currency_id: CurrencyId::from_stored(text(after, "currency_id")?)?,
         total_price: positive(after, "sale_price")?,
         unit_price: positive(after, "unit_price")?,
         min_active_market_price: optional_integer(after, "min_active_market_price")?,
@@ -227,7 +227,7 @@ fn parse_trade(event: &OutboxEvent, after: &Value) -> Result<Trade> {
         }
         items.push(TradedItem {
             from_initiator,
-            template_id: TemplateId::new(text(item, "template_id")?)?,
+            template_id: TemplateId::from_stored(text(item, "template_id")?)?,
             valuation_bucket: bucket(item),
             quantity: optional_integer(item, "quantity")?.unwrap_or(1).max(1),
             appraised_value: appraisal(item),
@@ -249,7 +249,7 @@ fn amounts(after: &Value, field: &str) -> Result<BTreeMap<CurrencyId, i64>> {
                 .as_i64()
                 .filter(|a| *a >= 0)
                 .ok_or_else(|| malformed(field))?;
-            Ok((CurrencyId::new(currency.as_str())?, amount))
+            Ok((CurrencyId::from_stored(currency.as_str())?, amount))
         })
         .collect()
 }
@@ -277,7 +277,7 @@ fn parse_transfer(event: &OutboxEvent, after: &Value) -> Result<Transfer> {
         tx_id: uuid(&event.payload, "tx_id")?,
         sender: sender.ok_or_else(|| malformed("postings"))?,
         receiver: receiver.ok_or_else(|| malformed("postings"))?,
-        currency_id: CurrencyId::new(text(after, "currency_id")?)?,
+        currency_id: CurrencyId::from_stored(text(after, "currency_id")?)?,
         amount: positive(after, "amount")?,
     })
 }

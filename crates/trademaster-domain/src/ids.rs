@@ -3,6 +3,7 @@
 use crate::error::{EconomyError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,6 +123,24 @@ pub fn reject_nul(field: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static READING_STORED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `read`, in which identifiers are deserialized as [`from_stored`](AccountId::from_stored)
+/// reads them, for JSON that an earlier release may have written.
+#[doc(hidden)]
+pub fn reading_stored<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READING_STORED.set(self.0);
+        }
+    }
+    let _restore = Restore(READING_STORED.replace(true));
+    read()
+}
+
 macro_rules! define_string_id {
     ($(#[$meta:meta])* $name:ident, $max_len:expr) => {
         $(#[$meta])*
@@ -131,11 +150,22 @@ macro_rules! define_string_id {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-                Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+                let raw = String::deserialize(deserializer)?;
+                if READING_STORED.get() { Self::from_stored(raw) } else { Self::new(raw) }
+                    .map_err(serde::de::Error::custom)
             }
         }
 
         impl $name {
+            /// Reads an identifier back from where it was stored.
+            ///
+            /// Release 1.0.0 could store one with surrounding whitespace. It is left out here, as
+            /// that release did when reading, while [`Self::new`] refuses it.
+            #[doc(hidden)]
+            pub fn from_stored(raw: impl AsRef<str>) -> Result<Self> {
+                Self::new(raw.as_ref().trim())
+            }
+
             /// Validates and constructs a non-empty bounded identifier without NUL characters or
             /// surrounding whitespace.
             pub fn new(raw: impl Into<String>) -> Result<Self> {

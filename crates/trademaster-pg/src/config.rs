@@ -56,7 +56,8 @@ pub struct PgConfig {
     /// Per-transaction `SET LOCAL statement_timeout` in milliseconds for maintenance work
     /// (migrations, partition creation, retention pruning, full audits).
     pub maintenance_statement_timeout_ms: u64,
-    /// Automatic retries on transient PostgreSQL serialization (`40001`) or deadlock (`40P01`) errors.
+    /// Automatic retries on transient PostgreSQL errors: serialization (`40001`), deadlock
+    /// (`40P01`), full lock table (`53200`).
     pub max_transient_retries: u32,
     /// Base jittered backoff in milliseconds between transient retries.
     pub retry_base_backoff_ms: u64,

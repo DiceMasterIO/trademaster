@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Full measurement: pods 1/2/4/8, 3,000 players, fixed rates, up to 20,000 players,
+# Full measurement: pods 1/2/4/8, 3,000 players, fixed rates, up to 40,000 players,
 # hot spots, and a chaos soak.
 # Needs Docker, the image postgres:18, and an otherwise idle machine. See docs/load-testing.md.
 #
-#   full-run.sh             everything, about 95 minutes
+#   full-run.sh             everything, about 100 minutes
 #   full-run.sh pods|players|crowd|rates|hot|soak ...    only these parts
 #
 # OUT=<dir>          where results go (default: target/loadtest-results)
 # REPEAT=3           repetitions of the 3,000-player runs
 # PLAYERS=3000       players online in the players, rates, and soak parts
+# CROWD="6000 10000 15000 20000 40000"   players online in the crowd part, one run each
 # SOAK_SECS=2100     length of the soak
 # FAULT_SECS=390     pause between two restarts of the database during the soak
 # FORCE=1            measure although the machine is busy; the numbers will be wrong
@@ -21,6 +22,7 @@ cd "$(dirname "$0")/../.."
 OUT=${OUT:-$PWD/target/loadtest-results}
 REPEAT=${REPEAT:-3}
 PLAYERS=${PLAYERS:-3000}
+CROWD=${CROWD:-6000 10000 15000 20000 40000}
 SOAK_SECS=${SOAK_SECS:-2100}
 FAULT_SECS=${FAULT_SECS:-390}
 ID=tm-loadtest-$$
@@ -98,7 +100,7 @@ rates() {
 
 # More players than a single database is meant for, to find out where it ends.
 crowd() {
-  for n in 6000 10000 15000 20000; do
+  for n in $CROWD; do
     run "crowd-$n" --players "$n" --pods 8 --jobs --direct --secs 60 --warmup-secs 45
   done
 }

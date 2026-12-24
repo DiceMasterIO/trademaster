@@ -609,6 +609,56 @@ async fn auctions_resume_when_two_expiries_of_one_bid_become_the_same() {
     w.finish().await;
 }
 
+/// 1.0.0 stored ids from JSON requests as they came, with whitespace around them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_earlier_release_stored_with_padded_ids_can_still_be_sold_and_replayed() {
+    let url = require_db!();
+    let w = World::new(&url, "padded").await;
+    grant(&w.econ, "b", 100).await.unwrap();
+    let k = key();
+    let mint = async || {
+        let (admin_ctx, template) = (admin(), TemplateId::new("sword").unwrap());
+        (w.econ.admin())
+            .mint_item(
+                &admin_ctx,
+                &realm(),
+                &template,
+                &account("seller"),
+                None,
+                &bag(),
+                1,
+                BindingPolicy::Unbound,
+                json!({}),
+                &k,
+            )
+            .await
+    };
+    let item = mint().await.unwrap();
+    let listing = w.post(&w.listing("seller", &item)).await.unwrap();
+    bid(&w.econ, listing.listing_id, "b", 100).await.unwrap();
+    exec(
+        &w.econ,
+        "UPDATE {{S}}.item_instances SET container_id = container_id || ' ', template_id = template_id || ' '; \
+         UPDATE {{S}}.auction_listings SET template_id = template_id || ' '; \
+         UPDATE {{S}}.idempotency_keys SET response_json = \
+             jsonb_set(response_json, '{container_id}', to_jsonb(response_json->>'container_id' || ' ')) \
+             WHERE response_json ? 'container_id'",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(mint().await.unwrap().instance_id, item.instance_id);
+    let read = w.econ.player().get_item(&realm(), item.instance_id).await;
+    assert_eq!(read.unwrap().unwrap().container_id, bag());
+    w.clock.advance(Duration::days(2));
+    assert!(w.econ.sweeper().sweep_all(10).await.is_ok());
+    let escrow = "SELECT COALESCE(sum(balance), 0)::BIGINT FROM {{S}}.currency_accounts WHERE account_id = 'escrow'";
+    assert_eq!(count(&w.econ, escrow).await, 0);
+    let read = w.econ.player().get_item(&realm(), item.instance_id).await;
+    assert_eq!(read.unwrap().unwrap().account_id, account("b"));
+    w.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trading_pause_stops_transfers_between_accounts_but_not_within_one() {
     let url = require_db!();

@@ -610,7 +610,7 @@ impl RiskEngine {
 fn decode_risk_flag(r: &PgRow) -> Result<RiskFlag> {
     Ok(RiskFlag {
         flag_id: FlagId::from_uuid(r.try_get("flag_id").map_err(map_err)?),
-        realm_id: RealmId::new(r.try_get::<String, _>("realm_id").map_err(map_err)?)?,
+        realm_id: RealmId::from_stored(r.try_get::<String, _>("realm_id").map_err(map_err)?)?,
         subject_type: r.try_get("subject_type").map_err(map_err)?,
         subject_id: r.try_get("subject_id").map_err(map_err)?,
         involved_accounts: r.try_get("involved_accounts").map_err(map_err)?,

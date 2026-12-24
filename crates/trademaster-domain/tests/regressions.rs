@@ -358,6 +358,18 @@ fn ids_that_differ_only_in_surrounding_whitespace_never_become_one_owner() {
     assert!(trademaster_domain::AccountId::new("a b").is_ok());
 }
 
+/// 1.0.0 did not look at ids inside requests given as JSON, so it stored them like that.
+#[test]
+fn ids_with_surrounding_whitespace_can_be_read_back_but_not_come_in_as_json() {
+    use trademaster_domain::{ContainerId, reading_stored};
+    let read = || serde_json::from_str::<ContainerId>("\"bag \"");
+    assert!(read().is_err());
+    assert_eq!(reading_stored(read).unwrap().as_str(), "bag");
+    assert!(read().is_err());
+    assert_eq!(ContainerId::from_stored(" bag").unwrap().as_str(), "bag");
+    assert!(ContainerId::from_stored(" ").is_err());
+}
+
 #[test]
 fn what_is_left_after_repaying_promotional_debt_does_not_depend_on_the_order_of_a_refund() {
     use trademaster_domain::{CurrencyPosting, promo::PromoBuckets};

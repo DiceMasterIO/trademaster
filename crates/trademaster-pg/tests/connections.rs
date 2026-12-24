@@ -369,3 +369,38 @@ async fn operations_are_small_futures() {
         assert!(size < 6 * 1024, "{sizes:?}: {what} is too large");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_against_a_silent_server_gives_its_connections_back() {
+    let Some((wire, econ, direct)) = behind_wire("slots", |cfg| {
+        cfg.max_connections = 4;
+        cfg.acquire_timeout_ms = 1_000;
+        cfg.player_operation_timeout_ms = 1_500;
+    })
+    .await
+    else {
+        return;
+    };
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(econ.begin_read_tx().await.unwrap().0);
+    }
+    for tx in open {
+        tx.commit().await.unwrap();
+    }
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    // The connections there are fall silent; new ones work.
+    wire.silence();
+    for _ in 0..4 {
+        let _ = econ.migrate().await;
+    }
+    let started = Instant::now();
+    while (econ.player())
+        .spendable_balance(&realm(), &account("a"), None, &gold())
+        .await
+        .is_err()
+    {
+        assert!(started.elapsed() < StdDuration::from_secs(20));
+    }
+    drop_schema(&direct).await;
+}

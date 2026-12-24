@@ -86,10 +86,10 @@ async fn aggregate(
     rows.iter()
         .map(|r| {
             let mut baseline = MarketPriceBaseline {
-                realm_id: RealmId::new(r.try_get::<String, _>("realm_id")?)?,
-                template_id: TemplateId::new(r.try_get::<String, _>("template_id")?)?,
+                realm_id: RealmId::from_stored(r.try_get::<String, _>("realm_id")?)?,
+                template_id: TemplateId::from_stored(r.try_get::<String, _>("template_id")?)?,
                 valuation_bucket: r.try_get("valuation_bucket")?,
-                currency_id: CurrencyId::new(r.try_get::<String, _>("currency_id")?)?,
+                currency_id: CurrencyId::from_stored(r.try_get::<String, _>("currency_id")?)?,
                 short_median_price: r.try_get("short_median_price")?,
                 short_sample_size: r.try_get("short_sample_size")?,
                 short_unique_buyers: r.try_get("short_unique_buyers")?,
@@ -243,9 +243,9 @@ pub(crate) async fn load_in_tx(
 fn decode(r: &PgRow, realm_id: &RealmId) -> TxResult<MarketPriceBaseline> {
     let mut baseline = MarketPriceBaseline {
         realm_id: realm_id.clone(),
-        template_id: TemplateId::new(r.try_get::<String, _>("template_id")?)?,
+        template_id: TemplateId::from_stored(r.try_get::<String, _>("template_id")?)?,
         valuation_bucket: r.try_get("valuation_bucket")?,
-        currency_id: CurrencyId::new(r.try_get::<String, _>("currency_id")?)?,
+        currency_id: CurrencyId::from_stored(r.try_get::<String, _>("currency_id")?)?,
         short_median_price: r.try_get("short_median_price")?,
         short_sample_size: r.try_get("short_sample_size")?,
         short_unique_buyers: r.try_get("short_unique_buyers")?,

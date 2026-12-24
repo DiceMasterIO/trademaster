@@ -139,13 +139,18 @@ async fn reads_and_writes_succeed_through_a_transaction_pooler() {
         "PgBouncer rejects connections sending extra_float_digits"
     );
 
-    // Control: the pooler really does break what the engine must avoid.
+    // Control: the pooler really does break what the engine must avoid. Not every time, because
+    // for a moment only one of its server connections may be free.
     let direct = connect(&pooler.url, config("control")).await;
-    let autocommit: std::result::Result<i32, _> = stmt::query_scalar("SELECT $1::INT")
-        .bind(1)
-        .fetch_one(direct.pool())
-        .await;
-    assert!(autocommit.is_err(), "pooler did not split the statement");
+    let mut broken = false;
+    for _ in 0..20 {
+        let autocommit: std::result::Result<i32, _> = stmt::query_scalar("SELECT $1::INT")
+            .bind(1)
+            .fetch_one(direct.pool())
+            .await;
+        broken |= autocommit.is_err();
+    }
+    assert!(broken, "pooler did not split the statement");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

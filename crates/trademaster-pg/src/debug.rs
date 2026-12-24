@@ -510,7 +510,7 @@ fn decode_event_row(
     Ok(EconomyEvent {
         event_id: EventId::from_uuid(row.try_get("event_id").map_err(map_sqlx_error)?),
         occurred_at: row.try_get("occurred_at").map_err(map_sqlx_error)?,
-        realm_id: RealmId::new(
+        realm_id: RealmId::from_stored(
             row.try_get::<String, _>("realm_id")
                 .map_err(map_sqlx_error)?,
         )?,
@@ -519,9 +519,9 @@ fn decode_event_row(
             row.try_get("correlation_id").map_err(map_sqlx_error)?,
         ),
         causation_id: caus_opt.map(EventId::from_uuid),
-        idempotency_key: idem_opt.map(IdempotencyKey::new).transpose()?,
+        idempotency_key: idem_opt.map(IdempotencyKey::from_stored).transpose()?,
         actor_account_id: row.try_get("actor_account_id").map_err(map_sqlx_error)?,
-        actor_character_id: char_opt.map(CharacterId::new).transpose()?,
+        actor_character_id: char_opt.map(CharacterId::from_stored).transpose()?,
         source,
         server_node_id: row.try_get("server_node_id").map_err(map_sqlx_error)?,
         event_type,
@@ -540,15 +540,15 @@ fn decode_rejected_row(row: &sqlx::postgres::PgRow) -> Result<RejectedAttempt> {
     Ok(RejectedAttempt {
         attempt_id: EventId::from_uuid(row.try_get("attempt_id").map_err(map_sqlx_error)?),
         occurred_at: row.try_get("occurred_at").map_err(map_sqlx_error)?,
-        realm_id: RealmId::new(
+        realm_id: RealmId::from_stored(
             row.try_get::<String, _>("realm_id")
                 .map_err(map_sqlx_error)?,
         )?,
         correlation_id: CorrelationId::from_uuid(
             row.try_get("correlation_id").map_err(map_sqlx_error)?,
         ),
-        idempotency_key: idem_opt.map(IdempotencyKey::new).transpose()?,
-        actor_account_id: actor_opt.map(AccountId::new).transpose()?,
+        idempotency_key: idem_opt.map(IdempotencyKey::from_stored).transpose()?,
+        actor_account_id: actor_opt.map(AccountId::from_stored).transpose()?,
         entity_type,
         entity_id: row.try_get("entity_id").map_err(map_sqlx_error)?,
         action: row.try_get("action").map_err(map_sqlx_error)?,
